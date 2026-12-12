@@ -68,6 +68,13 @@ int main() {
         rejects("invalid_request", [&] { client.set_config("/appearance/~2bad", 1); });
         rejects("invalid_request", [&] { client.set_config("/appearance/unknown", 1); });
         rejects("invalid_request", [&] { client.set_config("/appearance/page_size", 99); });
+    rejects("invalid_request", [&] {
+        client.set_config("/shortcuts/toggle_ascii", "Control+Shift");
+    });
+    rejects("invalid_request", [&] {
+        client.patch_config({{"shortcuts", {{"next_page", "Control+Alt+j"},
+                                             {"cancel", "Alt+Control+J"}}}});
+    });
         rejects("invalid_request", [&] { client.replace_phrases("bad code\t中文\t1\n"); });
         rejects("invalid_request", [&] { client.upsert_phrase({"bad code", "中文", 1}); });
         rejects("invalid_request", [&] { client.upsert_phrase({"ok", "中文", -1}); });

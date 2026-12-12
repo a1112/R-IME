@@ -21,6 +21,8 @@ $ctl = Join-Path $installation.directory 'r-ime-ctl.exe'
 
 Linux 安装后直接使用 `r-ime-ctl`。源码构建后的 Windows 工具位于 `build-windows/bin/r-ime-ctl.exe`。引擎需要先运行；工具不会自动启动引擎或重放失败的操作。
 
+设置窗口关闭后，可继续从 `r-ime-ctl status` 查询 worker，从 `r-ime-ctl config get` 读取有效配置及原始短语。引擎可连接且配置需修复时，快照包含 `recovery_required:true` 和 `diagnostic`。引擎停机时，两条命令均以退出码 1 返回 `error.code:"transport_error"`、`sessions_invalidated:true`，且无配置快照。权限或连接超时也可产生 `transport_error`，详情见 `error.message`。
+
 | 命令 | 行为 |
 | --- | --- |
 | `status` | 查询有效配置、引擎状态或恢复诊断 |
@@ -54,6 +56,14 @@ Linux 安装后直接使用 `r-ime-ctl`。源码构建后的 Windows 工具位�
 配置、方案、标点默认值、候选数量和短语变更可能触发部署；备份也会短暂关闭并重开引擎以一致地读取用户词库。这些操作可能取消所有当前组合并使会话失效。成功响应中的 `sessions_invalidated:true` 表示应重新创建会话；传输失败也使该连接的会话失效。纯颜色、字体、排列和快捷键调整通常保留会话。不要在其他应用正在组合文字时主动备份或部署。
 
 配置和短语更新使用一次有效快照，发送 `expected_config` 和原始 `expected_phrases`。若其他客户端已修改数据，引擎拒绝本次写入且保留当前会话；调用者应重新读取并让用户决定如何处理冲突。接口不会自动覆盖或重试。文件路径读写使用 UTF-8 / Windows 宽字符路径，导出使用原子替换。
+
+### 输入法内部快捷键
+
+`Control+Alt+j` 和 `Alt+Control+J` 表示同一组合。修饰键的顺序、大小写和重复书写不改变组合。需要按住 Shift 时请写出 `Shift+j` 这类组合。单按 Shift 仅用于切换中英文。Windows 固定的全半角、标点及系统输入法切换键仍由原平台入口管理。
+
+保存冲突会返回 `invalid_request`，消息列出参与冲突的动作。只有修饰键的组合（如 `Control+Shift`）需要加一个普通键。合法的不同动作保留各自的组合，保存和读回保留输入的拼写。
+
+旧配置可以用 `config get` 打开。响应中的 `shortcut_warning` 说明哪些自定义绑定暂停生效以及如何修正。只有一处需要修改时用 `config set`；多处可在设置页逐项修正后一次应用，也可用 C++ `patch_config`，或将 `config get` 的 `config` 对象另存为 JSON、修正后用 `config import`。首次替换有问题的文件时，原始字节保存在同目录的 `config.json.shortcuts-legacy`，不同的已有副本用编号保留。恢复带问题快捷键的备份前，可先在备份副本的 `config.shortcuts` 中修正相应条目。
 
 ## Python：常驻 JSON Lines 桥接
 
@@ -101,9 +111,10 @@ with subprocess.Popen(
 int main() {
     try {
         rime_ime::ControlClient control;
-        std::cout << control.status().dump() << '\n';
-        auto result = control.set_config("/appearance/font_size", 18);
-        std::cout << result.dump() << '\n';
+        const auto status = control.status();
+        const auto effective = control.configuration();
+        std::cout << status.dump() << '\n';
+        std::cout << effective.dump() << '\n';
     } catch (const rime_ime::ControlError& error) {
         std::cerr << error.code() << ": " << error.what() << '\n';
         return 1;
@@ -113,7 +124,16 @@ int main() {
 
 源码中链接 `rime-ime-control`；安装后使用 `find_package(RIME 0.2 CONFIG REQUIRED)` 与 `target_link_libraries(your_app PRIVATE RIME::control)`。SDK 安装包含控制库、依赖静态库、公共头文件和 CMake package。Linux 需要系统 `nlohmann_json` 开发包；Windows 源码构建所用的 JSON 依赖随 CMake SDK 安装。
 
-`examples/CMakeLists.txt` 是可独立构建的只读 C++ 示例。将 SDK 安装到自己的目录后，使用 `cmake -S examples -B build-control-example -DCMAKE_PREFIX_PATH=SDK目录`，再执行 `cmake --build build-control-example --config Release`。
+`examples/CMakeLists.txt` 是可独立构建的只读 C++ 示例。将 SDK 安装到自己的目录后，可从仓库根目录或 SDK 内的 `share/r-ime` 目录执行以下命令。
+
+```sh
+cmake -S examples -B build-control-example -DCMAKE_PREFIX_PATH=/path/to/sdk
+cmake --build build-control-example --config Release
+./build-control-example/r-ime-control-example status
+./build-control-example/r-ime-control-example config get
+```
+
+Windows 多配置生成器将示例放在 `build-control-example/Release/r-ime-control-example.exe`。示例默认执行 `status`，通过 `ControlClient::status()` 和 `ControlClient::configuration()` 读取与 CLI 相同的 v1 响应。配置试验时让两个进程使用同一套 XDG 目录或 `RIME_USER_ROOT`。示例在 IPC 不可用时以退出码 1 输出与 CLI 相同的 JSON 错误，直接使用 SDK 的程序可捕获 `ControlError` 并读取 `code()` 和 `sessions_invalidated()`。
 
 默认启用 `RIME_BUILD_CONTROL=ON`，可设为 `OFF`。只构建控制工具可关闭 `RIME_BUILD_ENGINE`、`RIME_BUILD_SETTINGS`、`RIME_BUILD_FCITX` 和 `RIME_BUILD_WINDOWS_TSF`，不需要 librime 或 Qt。接口不承诺跨编译器的二进制 ABI；SDK 与应用需要一致的编译器、架构、运行库和 nlohmann/json 版本。
 
@@ -126,9 +146,10 @@ int main() {
 直接通信通常应使用 SDK 或桥接，以便检查序号和处理平台帧格式。
 
 - Linux：当前用户拥有且仅该用户可读写的 Unix socket，UTF-8 JSON + 换行。检查双方用户身份。
-- Windows：带当前用户 SID ACL 的命名管道，每帧为 4 字节小端无符号长度加 UTF-8 JSON，无行分隔符。
+- Windows：命名管道只授予当前用户 SID 并拒绝网络客户端。每帧为 4 字节小端无符号长度加 UTF-8 JSON。
 - 帧上限 136 MiB，配置 1 MiB、短语 8 MiB。请求为 `{version:1,id:递增正整数,session:0或已拥有的ID,op:操作,...}`；响应回显版本、序号和会话，`create` 返回新 ID。
-- `configuration`：会话 0，返回有效 `config`、原始短语 TSV `phrases`、`recovery_required` 和 `diagnostic`。
+- `status`（会话 0）和 `configuration` 使用同一当前用户 IPC 权限，供 CLI、SDK 与设置程序查询。只读示例仅发送这两种查询请求。
+- `configuration`：会话 0，返回 `config`、原始短语 TSV `phrases`、`recovery_required` 和 `diagnostic`。旧快捷键需要修正时附带 `shortcut_warning`，`config.shortcuts` 保留可编辑的原有值。
 - `configure`：会话 0，完整 `config`、可选 `phrases`，以及可选 `expected_config` / `expected_phrases`。没有条件字段的旧客户端保持既有行为。
 - `backup` / `restore`：会话 0；备份返回 `backup` 对象，恢复请求携带该对象。
 - `create(sensitive)` / `destroy` / `status` / `reset`：建立、销毁、查询或取消自己的组合。

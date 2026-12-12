@@ -83,6 +83,69 @@ Linux CMake 安装已在私有临时前缀完成，包含控制工具、公共�
 并向真实私有 worker 查询状态；安装后的 Python JSON Lines 示例成功读取候选并提交“你好”。
 这两个示例均使用内存文件系统中的独立 XDG 用户数据，验证结束后停止了测试 worker。
 
+## 设置窗口与独立控制客户端（2026-12-06）
+
+本机使用 macOS arm64、Qt 6.11.1、官方 librime 1.17.0 和仓内共享词库。临时副本适配了 Linux worker 和客户端的 Unix socket 系统调用与进程路径，Qt 设置程序通过 `QQuickWindow::close()` 关闭真实的离屏窗口。配置、运行目录和安装前缀均独立。[librime 发布版本](https://github.com/rime/librime/releases/tag/1.17.0)
+
+| 检查 | 实际结果 |
+| --- | --- |
+| SDK 独立安装与消费 | 从临时安装前缀使用 `find_package(RIME 0.2 CONFIG REQUIRED)` 构建 `r-ime-control-example`。动态库检查只列出 macOS 系统库和 C++ 运行时。 |
+| 设置窗口关闭 | 设置连接到 worker 并正常退出。CLI 与 C++ 程序各自调用 `status` 和 `config get`，均返回 v1 和同一份有效配置，字号为 23。 |
+| 独立修改与重开设置 | UI 关闭期间由 CLI 应用字号 25，两个程序立即读回 25。设置重新打开后也显示 25，仍连接同一个 worker。 |
+| IPC 权限与停机 | 两个程序均拒绝权限为 0660 的测试 socket。恢复权限并停止 worker 后，`status` 和 `config get` 的退出码均为 1，磁盘上的测试配置字节保持一致。 |
+| 回归 | `control-api` 1/1 通过；`control-cli` 对真实隔离 worker 和安装版 C++ 示例运行通过。现有用例同时验证跨连接会话拒绝、无效协议版本和过期配置冲突。 |
+
+停机后的 CLI 和 C++ 示例均输出如下 JSON。
+
+```json
+{"error":{"code":"transport_error","message":"输入引擎未启动或 socket 权限无效"},"ok":false,"sessions_invalidated":true,"version":1}
+```
+
+此节记录 macOS 兼容夹具。Linux 原生窗口与 socket 的结果见下一节。[接口与重放命令](control-api.md) · [回归用例](../tests/control_cli_test.py)
+
+## Linux 原生设置关窗与 IPC 复核（2026-12-06）
+
+在本机隔离的 Ubuntu 26.04.1 LTS arm64 虚拟机中，以 GNU 15.2.0、Qt 6.10.2 和发行版 librime 1.16.1 构建原生 Linux ELF。Xvfb 和 Openbox 提供 X11 显示，Qt 使用 `xcb`。产品设置窗口使用正常启动入口。仓库当前工作树的原样副本与本地记录的上游干净提交 `f9efc75a9fd4923d58dde0be3644bff39ff04413` 分别通过完整流程。工作树的 64 个源码输入在来宾逐项校验通过。干净构建使用该提交的 `git archive`，独立示例使用当前示例源码链接干净构建安装的 CMake SDK。[Ubuntu 官方镜像](https://cloud-images.ubuntu.com/releases/resolute/release-20260927/) · [设置入口](../src/settings/main.cpp) · [IPC 客户端](../src/ipc/client.cpp)
+
+| 构建 | 运行目录 | 同一实例与可见窗口 |
+| --- | --- | --- |
+| 当前工作树原样副本 | `/tmp/ri-qa` | worker PID `12610`、socket inode `1180`、引擎 generation `2`。Qt 初次 PID `12619`、重开 PID `12642`，请求 v1 `configuration`。 |
+| 上游干净提交 `f9efc75` | `/tmp/ri-clean` | worker PID `13000`、socket inode `2091`、引擎 generation `2`。Qt 初次 PID `13009`、重开 PID `13032`，请求 v1 `status`。 |
+
+两次均在各自的 `state` 下设置独立 XDG 配置、数据、缓存和运行目录。样本 `native-close-1206` 的原始 TSV 是 `fenli\t原生关窗验收\t260\n`。worker 使用发行版的 `/usr/share/rime-data`。顺序和输出如下。
+
+1. CLI 通过正常 `config set /appearance/font_size 23` 和 `phrases import` 应用样本。用 `r-ime-settings --page appearance` 打开窗口。`wmctrl -lp` 及 `xwininfo` 确认「R-IME 设置」窗口 `0x00400007` 为 `IsViewable`。`strace` 记录实际设置进程连接各自 `state/run/r-ime/engine.sock`，收到协议 v1 的成功响应，会话号为 `0`，字号为 `23`。
+2. `wmctrl -ic 0x00400007` 发送窗口管理器关闭请求。两次构建的设置进程均以 0 退出，窗口从 X11 列表移除。worker PID、socket inode、`0600` 权限和 generation 与关窗前一致。
+3. 关窗后启动下面四个独立查询进程。CLI 和 C++ 的同类响应一致。`status` 返回引擎版本 `1.16.1`、generation `2`、默认方案 `rime_ime_pinyin` 和字号 `23`。`config get` 返回相同有效配置、`recovery_required=false` 和原始短语 `fenli\t原生关窗验收\t260\n`。
+4. 保持窗口关闭，用 CLI 把字号改成 `25`。CLI 和 C++ 再次读到 `25`，短语、PID、socket inode 和 generation 一致。重新打开设置，跟踪确认窗口也从同一 socket 读到 `25`，再次关窗正常退出。
+5. 对各自的测试 worker 发送 `SIGTERM`，确认退出码 0 且 socket 已移除。重复四条查询，退出码均为 1，输出与上节 `transport_error` JSON 一致。停机前后测试配置的 SHA-256 均为 `8dd6daec2238211da451be4e4faceaf63f8832996b2c88213b93a23b4adc0bd8`。
+
+以下为当前工作树构建实际使用的独立进程命令。干净提交将路径前缀替换为 `/tmp/ri-clean`。
+
+```sh
+/tmp/ri-qa/install/bin/r-ime-ctl status
+/tmp/ri-qa/install/bin/r-ime-ctl config get
+/tmp/ri-qa/consumer/r-ime-control-example status
+/tmp/ri-qa/consumer/r-ime-control-example config get
+```
+
+在来宾 `/tmp/ri-qa` 中的定向构建与安装命令如下。
+
+```sh
+cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF -DRIME_BUILD_FCITX=OFF -DRIME_BUILD_WINDOWS_TSF=OFF \
+  -DCMAKE_INSTALL_PREFIX=/tmp/ri-qa/install
+cmake --build build --parallel 2 --target r-ime-engine r-ime-ctl r-ime-settings
+cmake --install build
+cmake -S install/share/r-ime/examples -B consumer -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/ri-qa/install
+cmake --build consumer --parallel 2
+```
+
+取证时用 `strace -f -s 4096 -e trace=connect,sendto,recvfrom` 观察正常设置启动。首轮临时采集器因转义匹配超时。重新解析实际 JSON，并按两份构建的实际设置请求匹配后，复用原二进制完成关窗。
+
+另在 macOS 上用原样源码和真实 librime 依赖执行 `cmake --build /private/tmp/ri-native.87ySo4/untouched-darwin --target r-ime-ctl r-ime-engine --parallel 2`。该构建在 Unix 客户端报 `SOCK_CLOEXEC`、`SOCK_NONBLOCK`、`ucred`、`SO_PEERCRED` 未定义。单独编译 worker 也遇到同类 Linux 接口错误。Windows 命名管道和 TSF、Linux Fcitx 宿主输入仍按各自的原生验收项目复核。[CMake 平台目标](../src/engine/CMakeLists.txt) · [控制接口](control-api.md)
+
 ## 必须在真实 KDE / Wayland 完成的发布检查
 
 以下项目尚未在当前 Windows/WSL 工作区验收，不能标记通过：

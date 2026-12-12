@@ -29,6 +29,47 @@ class SettingsTest : public QObject {
         QVERIFY(!b.setValue("shortcuts", "cancel", "Shift"));
         QCOMPARE(b.value("shortcuts", "cancel").toString(), QString("Escape"));
     }
+    void shortcutConflictNamesBothActionsAndKeepsDraft() {
+        QTemporaryDir dir;
+        SettingsBackend b(paths(dir), false);
+        QVERIFY(b.setValue("shortcuts", "toggle_ascii", "Alt+Control+J"));
+        QVERIFY(!b.setValue("shortcuts", "cancel", "Control+Alt+j"));
+        QVERIFY(b.error().contains("toggle_ascii"));
+        QVERIFY(b.error().contains("cancel"));
+        QVERIFY(b.error().contains(QString::fromUtf8("选择不同组合")));
+        QCOMPARE(b.value("shortcuts", "toggle_ascii").toString(), QString("Alt+Control+J"));
+        QCOMPARE(b.value("shortcuts", "cancel").toString(), QString("Escape"));
+        QVERIFY(b.setValue("shortcuts", "cancel", "Shift+j"));
+        QVERIFY(b.shortcutWarning().isEmpty());
+    }
+    void legacyShortcutDraftCanBeRepairedOneFieldAtATime() {
+        QTemporaryDir dir;
+        auto p = paths(dir);
+        auto config = rime_ime::default_config();
+        config["shortcuts"]["toggle_ascii"] = "Control+Alt+j";
+        config["shortcuts"]["next_page"] = "Alt+Control+J";
+        config["shortcuts"]["cancel"] = "Control+Shift";
+        config["appearance"]["theme"] = "dark";
+        const auto original = config.dump(4) + "\n";
+        rime_ime::atomic_write(p.config, original);
+        SettingsBackend b(p, false);
+        QVERIFY(b.error().isEmpty());
+        QVERIFY(b.shortcutWarning().contains("next_page"));
+        QVERIFY(b.shortcutWarning().contains("cancel"));
+        QVERIFY(b.setValue("shortcuts", "next_page", "F7"));
+        QVERIFY(!b.shortcutWarning().contains("next_page"));
+        QVERIFY(b.shortcutWarning().contains("cancel"));
+        b.apply();
+        QVERIFY(!b.busy());
+        QVERIFY(b.error().contains(QString::fromUtf8("只有修饰键")));
+        QCOMPARE(rime_ime::read_file(p.config), original);
+        QVERIFY(b.setValue("shortcuts", "cancel", "F8"));
+        QVERIFY(b.shortcutWarning().isEmpty());
+        QVERIFY(b.dirty());
+        QCOMPARE(b.value("appearance", "theme").toString(), QString("dark"));
+        QVERIFY(!b.setValue("shortcuts", "cancel", "SHIFT"));
+        QVERIFY(b.setValue("shortcuts", "toggle_ascii", "Shift"));
+    }
     void fullWidthEditsAreBooleanAndStaged() {
         QTemporaryDir dir;
         SettingsBackend b(paths(dir), false);

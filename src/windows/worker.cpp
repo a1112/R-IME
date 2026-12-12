@@ -24,20 +24,17 @@ void copy_tree(const fs::path &from, const fs::path &to, bool databases_only = f
          ++it) {
         require(!it->is_symlink(), "user data must not contain symlinks");
         auto relative = fs::relative(it->path(), from);
+        const auto filename = it->path().filename();
         // Windows LevelDB opens live logs without read sharing. Deployment only
         // needs dictionaries; copy user databases after closing the live engine.
-        if (!databases_only && it->is_directory() &&
-            it->path().filename().string().ends_with(".userdb")) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (relative.begin()->string() == "build") {
+        if (filename == L"build" ||
+            (!databases_only && it->is_directory() && path_utf8(filename).ends_with(".userdb"))) {
             if (it->is_directory())
                 it.disable_recursion_pending();
             continue;
         }
         if (databases_only) {
-            auto first = relative.begin()->string();
+            auto first = path_utf8(*relative.begin());
             if (first.find(".userdb") == std::string::npos) {
                 if (it->is_directory())
                     it.disable_recursion_pending();
@@ -47,7 +44,7 @@ void copy_tree(const fs::path &from, const fs::path &to, bool databases_only = f
         auto destination = to / relative;
         if (it->is_directory())
             fs::create_directories(destination);
-        else if (it->is_regular_file() && it->path().filename() != L"LOCK") {
+        else if (it->is_regular_file() && filename != L"LOCK") {
             fs::create_directories(destination.parent_path());
             fs::copy_file(it->path(), destination, fs::copy_options::overwrite_existing);
         }
@@ -84,27 +81,35 @@ struct Worker {
             } else
                 fs::remove_all(old);
         }
+        const auto effective = user() / L"r-ime-effective.json";
+        const auto source_phrases = paths.data / L"phrases.tsv";
+        const auto phrase_snapshot = user() / L"r-ime-phrases.tsv";
+        const bool cached = fs::exists(user() / L"build" / L"rime_ime_pinyin.schema.yaml");
+        std::string phrases;
         try {
-            if (fs::exists(user() / L"r-ime-effective.json")) {
-                config = load_config(user() / L"r-ime-effective.json");
-                save_config(paths.config, config);
-                if (fs::exists(user() / L"r-ime-phrases.tsv"))
-                    atomic_write(paths.data / L"phrases.tsv",
-                                 read_file(user() / L"r-ime-phrases.tsv"));
-            } else
-                config = load_config(paths.config);
+            const bool deployed = fs::exists(effective);
+            config = load_config(deployed ? effective : paths.config);
+            if (deployed)
+                save_config(paths.config, config, ConfigValidation::Stored);
+            const bool restore_phrases = deployed && fs::exists(phrase_snapshot);
+            const auto &active_phrases = restore_phrases ? phrase_snapshot : source_phrases;
+            if (fs::exists(active_phrases))
+                phrases = read_file(active_phrases);
+            if (restore_phrases)
+                atomic_write(source_phrases, phrases);
+            // Existing compiled schemas read stabledb data at engine startup.
+            if (cached)
+                write_phrase_dictionary(user(), phrases);
         } catch (const std::exception &error) {
             startup_error = error.what();
             return;
         }
-        if (!fs::exists(user() / L"build" / L"rime_ime_pinyin.schema.yaml")) {
-            prepare_schemas(overlay, user(), config);
+        if (!cached) {
+            prepare_schemas(overlay, user(), config, phrases);
             deploy_child(user());
-            save_config(user() / L"r-ime-effective.json", config);
-            save_config(paths.config, config);
-            atomic_write(user() / L"r-ime-phrases.tsv", fs::exists(paths.data / L"phrases.tsv")
-                                                            ? read_file(paths.data / L"phrases.tsv")
-                                                            : "");
+            save_config(user() / L"r-ime-effective.json", config, ConfigValidation::Stored);
+            save_config(paths.config, config, ConfigValidation::Stored);
+            atomic_write(phrase_snapshot, phrases);
         }
         start();
     }
@@ -199,7 +204,7 @@ struct Worker {
             if (moved)
                 rename_data_directory(old, paths.data);
             config = previous;
-            save_config(paths.config, previous);
+            save_config(paths.config, previous, ConfigValidation::Stored);
             if (startup_error.empty())
                 start();
             throw;
@@ -214,6 +219,8 @@ struct Worker {
             auto reply = response(request);
             reply["ok"] = false;
             reply["error"] = error.what();
+            if (dynamic_cast<const ShortcutError *>(&error))
+                reply["error_code"] = "invalid_request";
             reply["sessions_invalidated"] = session_generation != before || (had_engine && !engine);
             return reply;
         }
@@ -231,6 +238,9 @@ struct Worker {
             reply["phrases"] = deployed_phrases();
             reply["recovery_required"] = !startup_error.empty();
             reply["diagnostic"] = startup_error;
+            auto warning = shortcut_diagnostic(config.at("shortcuts"));
+            if (!warning.empty())
+                reply["shortcut_warning"] = std::move(warning);
             return reply;
         }
         if (op == "status" && request.value("session", uint64_t{}) == 0) {
@@ -261,6 +271,8 @@ struct Worker {
                     return reply;
                 }
             }
+            auto next = normalize_config(op == "configure" ? request.at("config")
+                                                           : request.at("backup").at("config"));
             deploying = true;
             struct Guard {
                 bool &value;
@@ -271,8 +283,6 @@ struct Worker {
             auto stage = paths.data.parent_path() / L".r-ime-data-stage";
             if (fs::exists(stage))
                 fs::remove_all(stage);
-            auto next = normalize_config(op == "configure" ? request.at("config")
-                                                           : request.at("backup").at("config"));
             std::string phrases;
             if (op == "configure") {
                 phrases = request.contains("phrases")
@@ -291,7 +301,7 @@ struct Worker {
                 try {
                     save_config(paths.config, next);
                 } catch (...) {
-                    save_config(user() / L"r-ime-effective.json", config);
+                    save_config(user() / L"r-ime-effective.json", config, ConfigValidation::Stored);
                     throw;
                 }
                 engine->update_config(next);
@@ -312,7 +322,7 @@ struct Worker {
                     copy_tree(paths.data, stage);
                 fs::remove(stage / L".transaction-committed");
                 atomic_write(stage / L"phrases.tsv", phrases);
-                prepare_schemas(overlay, stage / L"rime", next);
+                prepare_schemas(overlay, stage / L"rime", next, phrases);
                 save_config(stage / L"rime" / L"r-ime-effective.json", next);
                 atomic_write(stage / L"rime" / L"r-ime-phrases.tsv", phrases);
                 lock.unlock();
@@ -359,14 +369,14 @@ int wmain(int argc, wchar_t **argv) {
     try {
         if (argc == 2 &&
             (std::wstring(argv[1]) == L"--shutdown" || std::wstring(argv[1]) == L"--status")) {
+            const bool shutdown = std::wstring(argv[1]) == L"--shutdown";
             Client client(Paths::from_environment().runtime / L"engine.sock");
             try {
-                auto reply = client.call(
-                    {{"op", std::wstring(argv[1]) == L"--shutdown" ? "shutdown" : "status"}}, 2000);
+                auto reply = client.call({{"op", shutdown ? "shutdown" : "status"}}, 2000);
                 std::cout << reply.dump() << '\n';
-                return 0;
+                return !shutdown && reply.value("recovery_required", false) ? 2 : 0;
             } catch (...) {
-                return std::wstring(argv[1]) == L"--shutdown" ? 0 : 1;
+                return shutdown ? 0 : 1;
             }
         }
         if (argc == 4 && std::wstring(argv[1]) == L"--deploy") {

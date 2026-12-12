@@ -13,6 +13,7 @@ class SettingsBackend : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
     Q_PROPERTY(QString diagnostic READ diagnostic NOTIFY stateChanged)
+    Q_PROPERTY(QString shortcutWarning READ shortcutWarning NOTIFY changed)
   public:
     explicit SettingsBackend(rime_ime::Paths paths = rime_ime::Paths::from_environment(),
                              bool connectEngine = true, QObject *parent = nullptr);
@@ -31,6 +32,7 @@ class SettingsBackend : public QObject {
     QString diagnostic() const {
         return diagnostic_;
     }
+    QString shortcutWarning() const;
     Q_INVOKABLE QVariant value(const QString &group, const QString &key) const;
     Q_INVOKABLE bool setValue(const QString &group, const QString &key, const QVariant &value);
     Q_INVOKABLE bool upsertPhrase(int index, const QString &code, const QString &text, int weight);

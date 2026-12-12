@@ -259,7 +259,7 @@ struct Worker {
         // Explicit reload/configure RPCs are the only way to apply edited settings.
         if (fs::exists(options.user / "r-ime-effective.json")) {
             config = load_config(options.user / "r-ime-effective.json");
-            save_config(options.paths.config, config);
+            save_config(options.paths.config, config, ConfigValidation::Stored);
             if (fs::exists(options.user / "r-ime-phrases.tsv"))
                 atomic_write(options.paths.data / "phrases.tsv",
                              read_file(options.user / "r-ime-phrases.tsv"));
@@ -310,25 +310,25 @@ struct Worker {
         }
     }
     bool configure(Json next, const std::string *phrases = nullptr) {
-        next = normalize_config(std::move(next));
         if (phrases)
             (void)parse_phrases(*phrases);
         std::string previous_phrases = fs::exists(options.paths.data / "phrases.tsv")
                                            ? read_file(options.paths.data / "phrases.tsv")
                                            : "";
+        const auto &next_phrases = phrases ? *phrases : previous_phrases;
         const std::string deployed_phrases = fs::exists(options.user / "r-ime-phrases.tsv")
                                                  ? read_file(options.user / "r-ime-phrases.tsv")
                                                  : "";
         if (engine && next["general"] == config["general"] && next["input"] == config["input"] &&
             next["appearance"]["page_size"] == config["appearance"]["page_size"] &&
-            (phrases ? *phrases : previous_phrases) == deployed_phrases) {
+            next_phrases == deployed_phrases) {
             // Color/font/layout and shortcut edits never interrupt active composition or
             // rebuild dictionaries. Page size and learning are compiled schema options.
-            save_config(options.user / "r-ime-effective.json", next);
+            save_config(options.user / "r-ime-effective.json", next, ConfigValidation::Stored);
             try {
-                save_config(options.paths.config, next);
+                save_config(options.paths.config, next, ConfigValidation::Stored);
             } catch (...) {
-                save_config(options.user / "r-ime-effective.json", config);
+                save_config(options.user / "r-ime-effective.json", config, ConfigValidation::Stored);
                 throw;
             }
             engine->update_config(next);
@@ -344,15 +344,9 @@ struct Worker {
         bool moved = false, installed = false;
         try {
             copy_safe(options.user, stage, true);
-            prepare_schemas(options.overlay, stage, next);
-            if (phrases) {
-                std::string tsv;
-                for (const auto &p : parse_phrases(*phrases))
-                    tsv += p.text + '\t' + p.code + '\t' + std::to_string(p.weight) + '\n';
-                atomic_write(stage / "rime_ime_phrases.txt", tsv);
-            }
-            save_config(stage / "r-ime-effective.json", next);
-            atomic_write(stage / "r-ime-phrases.tsv", phrases ? *phrases : previous_phrases);
+            prepare_schemas(options.overlay, stage, next, next_phrases);
+            save_config(stage / "r-ime-effective.json", next, ConfigValidation::Stored);
+            atomic_write(stage / "r-ime-phrases.tsv", next_phrases);
             deploy_child(options, stage, pump_typing);
             engine.reset();
             if (fs::exists(options.user))
@@ -373,9 +367,9 @@ struct Worker {
             move_directory(stage, options.user);
             installed = true;
             auto candidate = make_engine(next);
-            save_config(options.paths.config, next);
+            save_config(options.paths.config, next, ConfigValidation::Stored);
             if (phrases)
-                atomic_write(options.paths.data / "phrases.tsv", *phrases);
+                atomic_write(options.paths.data / "phrases.tsv", next_phrases);
             atomic_write(options.user / ".transaction-committed", "1\n");
             config = next;
             engine = std::move(candidate);
@@ -394,7 +388,7 @@ struct Worker {
             fs::remove_all(stage, ignored);
             try {
                 if (installed) {
-                    save_config(options.paths.config, config);
+                    save_config(options.paths.config, config, ConfigValidation::Stored);
                     if (phrases)
                         atomic_write(options.paths.data / "phrases.tsv", previous_phrases);
                 }
@@ -425,11 +419,10 @@ struct Worker {
             auto next = load_config(staged.config);
             fs::remove(staged.data / ".transaction-committed");
             fs::remove(staged.data / relative / ".transaction-committed");
-            atomic_write(staged.data / relative / "r-ime-phrases.tsv",
-                         fs::exists(staged.data / "phrases.tsv")
-                             ? read_file(staged.data / "phrases.tsv")
-                             : "");
-            prepare_schemas(options.overlay, staged.data / relative, next);
+            const auto source_phrases = staged.data / "phrases.tsv";
+            auto restored_phrases = fs::exists(source_phrases) ? read_file(source_phrases) : "";
+            atomic_write(staged.data / relative / "r-ime-phrases.tsv", restored_phrases);
+            prepare_schemas(options.overlay, staged.data / relative, next, restored_phrases);
             save_config(staged.data / relative / "r-ime-effective.json", next);
             deploy_child(options, staged.data / relative, pump_typing);
             sync_tree(staged.data);
@@ -461,7 +454,7 @@ struct Worker {
             fs::remove_all(stage, ignored);
             try {
                 if (installed)
-                    save_config(options.paths.config, config);
+                    save_config(options.paths.config, config, ConfigValidation::Stored);
             } catch (const std::exception &error) {
                 std::cerr << "R-IME restore rollback: " << error.what() << '\n';
             }
@@ -500,6 +493,9 @@ struct Worker {
                 reply["phrases"] = deployed_phrases();
                 reply["recovery_required"] = !startup_error.empty();
                 reply["diagnostic"] = startup_error;
+                auto warning = shortcut_diagnostic(config.at("shortcuts"));
+                if (!warning.empty())
+                    reply["shortcut_warning"] = std::move(warning);
                 return reply;
             }
             if (op == "configure") {
@@ -530,11 +526,11 @@ struct Worker {
                         "configuration is damaged; restore a valid backup first: " + startup_error);
             }
             if (op == "configure" || op == "reload") {
+                auto next = normalize_config(op == "configure" ? request.at("config")
+                                                               : load_config(options.paths.config));
                 if (!startup_error.empty() && fs::exists(options.paths.config))
                     atomic_write(options.paths.config.string() + ".invalid",
                                  read_file(options.paths.config));
-                auto next =
-                    op == "configure" ? request.at("config") : load_config(options.paths.config);
                 std::string phrases;
                 const std::string *ptr = nullptr;
                 if (request.contains("phrases")) {
@@ -559,6 +555,7 @@ struct Worker {
                 return reply;
             }
             if (op == "restore") {
+                validate_config(request.at("backup").at("config"));
                 if (!startup_error.empty() && fs::exists(options.paths.config))
                     atomic_write(options.paths.config.string() + ".invalid",
                                  read_file(options.paths.config));
@@ -576,6 +573,8 @@ struct Worker {
             recover_engine();
             reply["ok"] = false;
             reply["error"] = error.what();
+            if (dynamic_cast<const ShortcutError *>(&error))
+                reply["error_code"] = "invalid_request";
             reply["sessions_invalidated"] = session_generation != before || (had_engine && !engine);
             return reply;
         }

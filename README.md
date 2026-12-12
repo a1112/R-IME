@@ -76,6 +76,7 @@ KDE/Wayland 的接入方式依发行版而异，请遵循
 自动化覆盖真实 Rime 输入、协议与会话隔离、配置/词库失败恢复、候选布局及设置。
 完整桌面验收清单与实际执行结果见 [验证记录](docs/verification.md)。
 Windows 的构建、TSF 宿主和安装验证单独记录在 [Windows 指南](docs/windows.md)。
+各模块的本地复测与未完成验收见 [2026-12-02 项目审计](docs/audit-2026-12-02.md)。
 
 架构见 [architecture.md](docs/architecture.md)。少量 Fcitx Wayland 封装保留在
 `src/fcitx/vendor`，上游来源和 LGPL 许可证随源码及安装一起提供。

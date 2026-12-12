@@ -37,6 +37,23 @@ Json raw_request(const Paths &paths, const Json &request) {
     check(win::transfer(pipe, bytes.data(), length, false, deadline), "raw protocol reply");
     return Json::parse(bytes);
 }
+DWORD worker_status_exit_code() {
+    const auto executable = win::install_directory() / L"r-ime-engine.exe";
+    auto command = L"\"" + executable.wstring() + L"\" --status";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                         CREATE_NO_WINDOW, nullptr, executable.parent_path().c_str(), &startup,
+                         &process),
+          "start installer worker readiness probe");
+    CloseHandle(process.hThread);
+    DWORD code{};
+    const bool finished = WaitForSingleObject(process.hProcess, 5000) == WAIT_OBJECT_0 &&
+                          GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    check(finished, "installer worker readiness probe must exit");
+    return code;
+}
 int main(int argc, char **argv) {
     auto root =
         fs::temp_directory_path() / (L"r-ime-中文-test-" + std::to_wstring(GetCurrentProcessId()));
@@ -61,6 +78,7 @@ int main(int argc, char **argv) {
             }
         }
         check(status.value("ok", false), ("native worker readiness: " + readiness_error).c_str());
+        check(worker_status_exit_code() == 0, "installer probe accepts a ready worker");
         auto mirror_failure = [&] {
             auto previous = client.call({{"op", "status"}}, 1000).at("config");
             auto changed = previous;
@@ -342,10 +360,13 @@ int main(int argc, char **argv) {
                   legacy_configured["sessions_invalidated"] == false &&
                   client.call({{"op", "status"}}, 1000)["config"] == changed,
               "legacy configure normalizes in-memory config immediately");
+        const auto obsolete_cache = paths.data / L"rime" / L"build" / L"r-ime-stale-cache-test.bin";
+        atomic_write(obsolete_cache, "old candidate build\n");
         client.call({{"op", "configure"},
                      {"config", config},
                      {"phrases", "ceshi\tWindows 定制短语\t100\n"}},
                     180000);
+        check(!fs::exists(obsolete_cache), "dictionary deployment discards nested generated caches");
         s = create();
         check(type(s, "ceshi")["candidates"][0]["text"] == "Windows 定制短语",
               "custom phrase deployment");
@@ -431,6 +452,7 @@ int main(int argc, char **argv) {
             }
         }
         check(recovery_status.value("ok", false), "recovery worker readiness");
+        check(worker_status_exit_code() == 2, "installer probe distinguishes recovery from readiness");
         auto recovery_snapshot = recovery_client.call({{"op", "configuration"}}, 1000);
         check(
             recovery_snapshot["recovery_required"] == true &&

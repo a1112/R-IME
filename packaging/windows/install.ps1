@@ -32,10 +32,10 @@ $previous=if(Test-Path -LiteralPath $manifest){Get-Content -LiteralPath $manifes
 if($previous -and $previous.status -eq 'installed'){Copy-Item -LiteralPath $manifest -Destination (Join-Path $state 'previous-installation.json') -Force}
 $record=@{version=$Version;root=$root;directory=$destination;tip=$tip;status='pending'}
 $record | ConvertTo-Json | Set-Content -LiteralPath $attempt -Encoding utf8
-$languageBefore=Get-WinUserLanguageList
-$defaultBefore=Get-WinDefaultInputMethodOverride
-$languageBefore | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $state 'language-list-before.json') -Encoding utf8
 try {
+    $languageBefore=Get-WinUserLanguageList
+    $defaultBefore=Get-WinDefaultInputMethodOverride
+    $languageBefore | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $state 'language-list-before.json') -Encoding utf8
     $arguments=@('-NoProfile','-File',('"'+$PSCommandPath+'"'),'-SourceDirectory',('"'+$source+'"'),'-InstallRoot',('"'+$root+'"'),'-Version',$Version,'-SystemPhase')
     $process=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -ArgumentList $arguments -WindowStyle Hidden -PassThru
     $process.WaitForExit()
@@ -69,6 +69,7 @@ try {
     do {
         $probe=Start-Process -FilePath (Join-Path $destination 'r-ime-engine.exe') -ArgumentList '--status' -WindowStyle Hidden -PassThru -Wait
         if($probe.ExitCode -eq 0){$ready=$true;break}
+        if($probe.ExitCode -eq 2){throw 'The installed engine started in recovery mode. Open R-IME Settings to repair configuration or restore a backup.'}
         Start-Sleep -Milliseconds 300
     }while((Get-Date) -lt $deadline)
     if(!$ready){throw 'The installed engine did not become ready within 90 seconds'}

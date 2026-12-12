@@ -9,9 +9,12 @@ if(TARGET rime-ime-control)
   add_test(NAME control-api COMMAND control-test)
   if(TARGET r-ime-engine)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(control-example-test ${PROJECT_SOURCE_DIR}/examples/control_client.cpp)
+    target_link_libraries(control-example-test PRIVATE rime-ime-control)
     add_test(NAME control-cli COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/control_cli_test.py
-      $<TARGET_FILE:r-ime-engine> $<TARGET_FILE:r-ime-ctl> ${PROJECT_SOURCE_DIR}/data/rime)
+      $<TARGET_FILE:r-ime-engine> $<TARGET_FILE:r-ime-ctl> ${PROJECT_SOURCE_DIR}/data/rime
+      $<TARGET_FILE:control-example-test>)
     set_tests_properties(control-cli PROPERTIES TIMEOUT 360)
   endif()
 endif()
@@ -43,7 +46,7 @@ endif()
 if(TARGET r-ime AND TARGET r-ime-engine)
   find_package(Fcitx5Core 5.1.12 REQUIRED)
   add_executable(fcitx-host-test fcitx_host_test.cpp)
-  target_link_libraries(fcitx-host-test PRIVATE Fcitx5::Core)
+  target_link_libraries(fcitx-host-test PRIVATE Fcitx5::Core rime-ime-core rime-ime-ipc)
   add_dependencies(fcitx-host-test r-ime r-ime-engine)
   add_test(NAME fcitx-host-integration
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/fcitx_host_test.py

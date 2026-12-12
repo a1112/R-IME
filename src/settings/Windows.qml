@@ -273,7 +273,13 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Note { text: "键名示例：Shift、Page_Down、Page_Up、Escape、Control+j。使用 Control / Alt / Shift / Super 和 + 组合。重复绑定及常见桌面冲突会被拒绝。" }
+                        Label {
+                            visible: settings.shortcutWarning.length > 0
+                            text: settings.shortcutWarning; textFormat: Text.PlainText
+                            color: window.highContrast ? systemPalette.windowText : window.dark ? "#ffad9f" : "#b64131"
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                        }
+                        Note { text: "可用字母、F1 至 F12、Page_Up、Page_Down、Escape、Tab。修饰键顺序和字母大小写视为同一组合。需要 Shift 时请写出，如 Control+Shift+j。单按 Shift 仅用于切换中英文。" }
                         SectionTitle { text: "常用操作" }
                         Card {
                             Repeater { model: ["Shift + 空格    切换全角和半角字符", "Ctrl + .    切换中文和英文标点（中文模式）", "空格    选择当前候选", "数字键    选择本页对应候选", "↑ / ↓    移动候选选中项", "← / →    移动输入串光标", "Enter    提交原始输入串"]; delegate: Label { required property string modelData; text: modelData; color: window.muted; font.pixelSize: 13 } }
@@ -344,11 +350,12 @@ ApplicationWindow {
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: window.borderColor }
             ColumnLayout {
                 Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24; Layout.topMargin: 10; Layout.bottomMargin: 14; spacing: 7
-                Label { visible: settings.error.length > 0; text: settings.error; color: window.dark ? "#ffad9f" : "#b64131"; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; maximumLineCount: 3; elide: Text.ElideRight }
+                Label { visible: settings.error.length > 0; text: settings.error; textFormat: Text.PlainText; color: window.dark ? "#ffad9f" : "#b64131"; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; maximumLineCount: 3; elide: Text.ElideRight }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 10
                     BusyIndicator { running: settings.busy; visible: running; implicitWidth: 22; implicitHeight: 22 }
                     Label { text: settings.busy ? settings.status : settings.dirty ? "有未应用的更改" : settings.status || "设置已加载"; color: window.muted; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+                    ActionButton { text: "修正快捷键"; visible: window.page !== 3 && settings.shortcutWarning.length > 0; enabled: !settings.busy; onClicked: window.page = 3 }
                     ActionButton { text: "放弃更改"; enabled: settings.dirty && !settings.busy; onClicked: settings.discard() }
                     ActionButton { text: settings.busy ? "处理中…" : "应用"; primary: true; enabled: settings.dirty && !settings.busy; onClicked: settings.apply() }
                 }

@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <limits>
 #include <rime_ime/control.hpp>
-#include <set>
 
 namespace rime_ime {
 ControlError::ControlError(std::string code, std::string message, bool sessions_invalidated)
@@ -43,33 +42,6 @@ void existing_keys(const Json &current, const Json &patch) {
         require(current.contains(it.key()), "configuration edit contains an unknown key");
         existing_keys(current.at(it.key()), it.value());
     }
-}
-// Validate an edit before connecting without rejecting a valid new shortcut
-// merely because it overlaps another *default* binding. Actual conflicts are
-// checked again against the worker's complete current configuration.
-void validate_edit(Json probe) {
-    const auto defaults = default_config();
-    if (probe.contains("shortcuts") && probe["shortcuts"].is_object()) {
-        auto &shortcuts = probe["shortcuts"];
-        std::set<std::string> fixed;
-        for (auto it = shortcuts.begin(); it != shortcuts.end(); ++it)
-            if (!defaults["shortcuts"].contains(it.key()) ||
-                it.value() != defaults["shortcuts"][it.key()])
-                fixed.insert(it.value().get<std::string>());
-        int next = 1;
-        for (auto it = shortcuts.begin(); it != shortcuts.end(); ++it) {
-            if (!defaults["shortcuts"].contains(it.key()) ||
-                it.value() != defaults["shortcuts"][it.key()])
-                continue;
-            std::string binding;
-            do {
-                binding = "F" + std::to_string(next++);
-            } while (fixed.count(binding));
-            it.value() = binding;
-            fixed.insert(binding);
-        }
-    }
-    validate_config(probe);
 }
 void usable(const Json &snapshot) {
     if (snapshot.value("recovery_required", false))
@@ -145,9 +117,10 @@ Json ControlClient::call(Json request, int timeout) {
         return impl_->client.call(std::move(request), timeout);
     } catch (const RpcError &error) {
         const auto &reply = error.reply();
-        const auto code = reply.contains("error_code") && reply["error_code"] == "conflict"
-                              ? "conflict"
-                              : "engine_error";
+        std::string code = "engine_error";
+        const auto declared = reply.find("error_code");
+        if (declared != reply.end() && (*declared == "conflict" || *declared == "invalid_request"))
+            code = declared->get<std::string>();
         throw ControlError(code, error.what(),
                            error.reply().value("sessions_invalidated", false));
     } catch (const std::exception &error) {
@@ -159,7 +132,10 @@ Json ControlClient::configuration() {
     try {
         if (!snapshot.at("config").is_object() || !snapshot.at("phrases").is_string())
             throw std::runtime_error("missing configuration or phrase text");
-        validate_config(snapshot["config"]);
+        validate_config(snapshot["config"], ConfigValidation::Stored);
+        auto shortcut_warning = shortcut_diagnostic(snapshot["config"].at("shortcuts"));
+        if (!shortcut_warning.empty())
+            snapshot["shortcut_warning"] = std::move(shortcut_warning);
         if (snapshot.contains("recovery_required") && !snapshot["recovery_required"].is_boolean())
             throw std::runtime_error("invalid recovery status");
         if (snapshot.contains("diagnostic") && !snapshot["diagnostic"].is_string())
@@ -186,7 +162,9 @@ Json ControlClient::patch_config(Json patch) {
         auto probe = default_config();
         existing_keys(probe, patch);
         probe.merge_patch(patch);
-        validate_edit(std::move(probe));
+        validate_config(probe, ConfigValidation::Stored);
+        if (patch.contains("shortcuts"))
+            validate_shortcuts(patch.at("shortcuts"));
     });
     auto snapshot = configuration();
     auto next = snapshot.at("config");
@@ -206,7 +184,12 @@ Json ControlClient::set_config(std::string pointer, Json value) {
         require(probe.contains(path), "configuration pointer does not identify an existing key");
         existing_keys(probe.at(path), value);
         probe.at(path) = value;
-        validate_edit(std::move(probe));
+        validate_config(probe, ConfigValidation::Stored);
+        const Json::json_pointer shortcuts("/shortcuts");
+        if (path == shortcuts)
+            validate_shortcuts(value);
+        else if (path.parent_pointer() == shortcuts)
+            validate_shortcuts(Json{{path.back(), value}});
         return path;
     });
     auto snapshot = configuration();
@@ -263,6 +246,7 @@ Json ControlClient::backup() {
 }
 Json ControlClient::restore(Json archive) {
     require(archive.is_object(), "backup archive must be an object");
+    validate([&] { validate_config(archive.at("config")); });
     return call({{"op", "restore"}, {"backup", std::move(archive)}});
 }
 void ControlClient::disconnect() {

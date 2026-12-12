@@ -58,8 +58,22 @@ bool highlight_candidate(Api *api, RimeSessionId id, std::size_t index, bool bac
     return bool(api->process_key(id, backward ? 0xff52 : 0xff54, 0));
 }
 } // namespace
-void prepare_schemas(const fs::path &overlay, const fs::path &user, const Json &cfg) {
-    validate_config(cfg);
+void write_phrase_dictionary(const fs::path &user, const std::string &tsv) {
+    // R-IME TSV comments have already been filtered by parse_phrases. In librime's
+    // text-first stabledb data a leading '#' can be part of the phrase itself.
+    std::string dictionary = "# no comment\n";
+    for (const auto &phrase : parse_phrases(tsv))
+        dictionary +=
+            phrase.text + '\t' + phrase.code + '\t' + std::to_string(phrase.weight) + '\n';
+    const auto file = user / "rime_ime_phrases.txt";
+    if (fs::is_regular_file(fs::symlink_status(file)) && fs::file_size(file) == dictionary.size() &&
+        read_file(file, dictionary.size()) == dictionary)
+        return;
+    atomic_write(file, dictionary);
+}
+void prepare_schemas(const fs::path &overlay, const fs::path &user, const Json &cfg,
+                     const std::string &phrases) {
+    validate_config(cfg, ConfigValidation::Stored);
     fs::create_directories(user);
     YAML::Node defaults;
     for (auto schema : schemas) {
@@ -82,13 +96,7 @@ void prepare_schemas(const fs::path &overlay, const fs::path &user, const Json &
         atomic_write(user / source.filename(), YAML::Dump(document) + "\n");
         fs::remove(user / (std::string(schema) + ".custom.yaml"));
     }
-    auto phrase_file = user.parent_path() / "phrases.tsv";
-    std::string rime_phrases;
-    if (fs::exists(phrase_file))
-        for (const auto &phrase : parse_phrases(read_file(phrase_file)))
-            rime_phrases +=
-                phrase.text + '\t' + phrase.code + '\t' + std::to_string(phrase.weight) + '\n';
-    atomic_write(user / "rime_ime_phrases.txt", rime_phrases);
+    write_phrase_dictionary(user, phrases);
 }
 void deploy(const fs::path &shared_data, const fs::path &user_data) {
     for (const auto *file :
@@ -132,7 +140,8 @@ struct Engine::Impl {
     std::map<std::uint64_t, Session> sessions;
     std::uint64_t generation = next_generation++;
     Impl(fs::path s, fs::path u, Json c)
-        : shared(path_utf8(s)), user(path_utf8(u)), config(normalize_config(std::move(c))) {
+        : shared(path_utf8(s)), user(path_utf8(u)),
+          config(normalize_config(std::move(c), ConfigValidation::Stored)) {
         auto traits = traits_for(shared, user);
         api->setup(&traits);
         api->initialize(&traits);
@@ -346,7 +355,7 @@ Json Engine::dispatch(const Json &request) {
     return impl_->run(request);
 }
 void Engine::update_config(const Json &config) {
-    impl_->config = normalize_config(config);
+    impl_->config = normalize_config(config, ConfigValidation::Stored);
 }
 void Engine::sync() {
     impl_->api->sync_user_data();

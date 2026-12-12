@@ -22,6 +22,11 @@ using Microsoft::WRL::ComPtr;
 namespace rime_ime::tsf {
 HINSTANCE module;
 std::atomic<long> objects{0};
+static constexpr bool sensitive_scope(InputScope scope) {
+    return scope == IS_PASSWORD || scope == IS_PRIVATE || scope == IS_NUMERIC_PASSWORD ||
+           scope == IS_NUMERIC_PIN || scope == IS_ALPHANUMERIC_PIN ||
+           scope == IS_ALPHANUMERIC_PIN_SET;
+}
 class Edit final : public ITfEditSession {
     ULONG refs_ = 1;
     std::function<HRESULT(TfEditCookie)> action_;
@@ -93,6 +98,7 @@ class Service final : public ITfTextInputProcessorEx,
     std::uint64_t session_ = 0, epoch_ = 0, revision_ = 0;
     Client client_{Paths::from_environment().runtime / "engine.sock"};
     Json config_ = default_config(), state_ = Json::object();
+    ShortcutBindings shortcuts_ = active_shortcuts(config_.at("shortcuts"));
     CandidateUi candidates_{
         static_cast<ITfTextInputProcessorEx *>(this),
         [this](ITfDocumentMgr **document) {
@@ -339,6 +345,9 @@ class Service final : public ITfTextInputProcessorEx,
                                                        : std::filesystem::file_time_type{};
             if (stamp != configStamp_) {
                 auto next = load_config(path);
+                auto bindings = active_shortcuts(next.at("shortcuts"));
+                if (bindings.toggle_ascii != shortcuts_.toggle_ascii)
+                    shiftPending_ = false;
                 bool inputChanged =
                     next["input"] != config_["input"] || next["general"] != config_["general"] ||
                     next["appearance"]["page_size"] != config_["appearance"]["page_size"];
@@ -356,50 +365,39 @@ class Service final : public ITfTextInputProcessorEx,
                 if (next["general"]["simplified"] != config_["general"]["simplified"])
                     simplified_ = next["general"]["simplified"].get<bool>();
                 config_ = std::move(next);
+                shortcuts_ = bindings;
                 configStamp_ = stamp;
                 sync_modes();
             }
         } catch (...) {
         } // The worker retains the last valid deployed configuration.
     }
-    bool matches(WPARAM key, const std::string &binding) {
-        unsigned required = 0;
-        size_t start = 0, next;
-        while ((next = binding.find('+', start)) != std::string::npos) {
-            auto modifier = binding.substr(start, next - start);
-            start = next + 1;
-            if (modifier == "Shift")
-                required |= 1;
-            if (modifier == "Control")
-                required |= 2;
-            if (modifier == "Alt")
-                required |= 4;
-            if (modifier == "Super")
-                required |= 8;
+    static std::uint32_t shortcut_key(WPARAM key) {
+        if (key >= 'A' && key <= 'Z')
+            return static_cast<std::uint32_t>(key);
+        if (key >= VK_F1 && key <= VK_F12)
+            return Shortcut::F1 + static_cast<std::uint32_t>(key - VK_F1);
+        switch (key) {
+        case VK_PRIOR:
+            return Shortcut::PageUp;
+        case VK_NEXT:
+            return Shortcut::PageDown;
+        case VK_ESCAPE:
+            return Shortcut::Escape;
+        case VK_TAB:
+            return Shortcut::Tab;
+        default:
+            return 0;
         }
-        unsigned actual = ((GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0) |
-                          ((GetKeyState(VK_CONTROL) & 0x8000) ? 2 : 0) |
-                          ((GetKeyState(VK_MENU) & 0x8000) ? 4 : 0) |
-                          (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) ? 8 : 0);
-        if (required != actual)
-            return false;
-        auto name = binding.substr(start);
-        if (name == "Page_Up")
-            return key == VK_PRIOR;
-        if (name == "Page_Down")
-            return key == VK_NEXT;
-        if (name == "Escape")
-            return key == VK_ESCAPE;
-        if (name == "Tab")
-            return key == VK_TAB;
-        if (name.size() > 1 && name[0] == 'F')
-            return key == VK_F1 + std::stoi(name.substr(1)) - 1;
-        return name.size() == 1 &&
-               key == static_cast<WPARAM>(std::toupper(static_cast<unsigned char>(name[0])));
     }
     Json shortcut(WPARAM key) {
-        auto binding = config_["shortcuts"]["toggle_ascii"].get<std::string>();
-        if (binding != "Shift" && matches(key, binding))
+        const auto sym = shortcut_key(key);
+        const std::uint32_t modifiers =
+            ((GetKeyState(VK_SHIFT) & 0x8000) ? Shortcut::Shift : 0u) |
+            ((GetKeyState(VK_CONTROL) & 0x8000) ? Shortcut::Control : 0u) |
+            ((GetKeyState(VK_MENU) & 0x8000) ? Shortcut::Alt : 0u) |
+            (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) ? Shortcut::Super : 0u);
+        if (shortcuts_.toggle_ascii.matches(sym, modifiers))
             return {{"op", "toggle_ascii"}};
         if (key == VK_SPACE && (GetKeyState(VK_SHIFT) & 0x8000) && !chord())
             return {{"op", "toggle_full_shape"}};
@@ -408,11 +406,11 @@ class Service final : public ITfTextInputProcessorEx,
             !((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000))
             return {{"op", "toggle_ascii_punctuation"}};
         if (!state_.value("preedit", std::string{}).empty()) {
-            if (matches(key, config_["shortcuts"]["next_page"]))
+            if (shortcuts_.next_page.matches(sym, modifiers))
                 return {{"op", "page"}, {"backward", false}};
-            if (matches(key, config_["shortcuts"]["previous_page"]))
+            if (shortcuts_.previous_page.matches(sym, modifiers))
                 return {{"op", "page"}, {"backward", true}};
-            if (matches(key, config_["shortcuts"]["cancel"]))
+            if (shortcuts_.cancel.matches(sym, modifiers))
                 return {{"op", "reset"}};
         }
         return Json();
@@ -481,7 +479,7 @@ class Service final : public ITfTextInputProcessorEx,
                 UINT length = 0;
                 if (SUCCEEDED(scope->GetInputScopes(&scopes, &length))) {
                     for (UINT i = 0; i < length; ++i)
-                        if (scopes[i] == IS_PASSWORD || scopes[i] == IS_PRIVATE)
+                        if (sensitive_scope(scopes[i]))
                             protectedField = true;
                     CoTaskMemFree(scopes);
                 }
@@ -969,6 +967,7 @@ class Service final : public ITfTextInputProcessorEx,
         } catch (...) {
             config_ = default_config();
         }
+        shortcuts_ = active_shortcuts(config_.at("shortcuts"));
         manager_->QueryInterface(IID_PPV_ARGS(&uiManager_));
         ComPtr<ITfCategoryMgr> category;
         if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -1102,7 +1101,7 @@ class Service final : public ITfTextInputProcessorEx,
         refresh_config();
         if (shift(key)) {
             if (!(flags & (1LL << 30)))
-                shiftPending_ = config_["shortcuts"]["toggle_ascii"] == "Shift" && !chord() &&
+                shiftPending_ = shortcuts_.toggle_ascii.is_shift_tap() && !chord() &&
                                 !blocked(context);
             *eaten = FALSE;
         } else {
@@ -1115,6 +1114,8 @@ class Service final : public ITfTextInputProcessorEx,
                                           BOOL *eaten) override {
         if (!eaten)
             return E_POINTER;
+        if (shift(key))
+            refresh_config();
         *eaten = shift(key) && shiftPending_ && !chord() && !blocked(context);
         return S_OK;
     }
@@ -1127,7 +1128,7 @@ class Service final : public ITfTextInputProcessorEx,
             refresh_config();
             if (shift(key)) {
                 if (!(flags & (1LL << 30)))
-                    shiftPending_ = config_["shortcuts"]["toggle_ascii"] == "Shift" && !chord() &&
+                    shiftPending_ = shortcuts_.toggle_ascii.is_shift_tap() && !chord() &&
                                     !blocked(context);
                 return S_OK;
             }
@@ -1158,7 +1159,8 @@ class Service final : public ITfTextInputProcessorEx,
             return E_POINTER;
         *eaten = FALSE;
         if (shift(key)) {
-            bool toggle = shiftPending_ && !chord();
+            refresh_config();
+            bool toggle = shiftPending_ && shortcuts_.toggle_ascii.is_shift_tap() && !chord();
             shiftPending_ = false;
             if (toggle)
                 try {

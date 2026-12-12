@@ -10,6 +10,7 @@
 
 using namespace rime_ime;
 namespace {
+constexpr auto draftConflict = "配置或短语已由其他客户端修改。当前草稿已保留。";
 std::filesystem::path localPath(const QUrl &url) {
     if (!url.isLocalFile() || url.toLocalFile().isEmpty())
         throw std::runtime_error("请选择本地文件。");
@@ -85,6 +86,9 @@ bool SettingsBackend::dirty() const {
 QVariant SettingsBackend::value(const QString &group, const QString &key) const {
     return config().value(group).toMap().value(key);
 }
+QString SettingsBackend::shortcutWarning() const {
+    return QString::fromStdString(shortcut_diagnostic(config_.at("shortcuts")));
+}
 void SettingsBackend::fail(const std::exception &e) {
     error_ = QString::fromUtf8(e.what());
     emit stateChanged();
@@ -98,7 +102,14 @@ bool SettingsBackend::setValue(const QString &group, const QString &key, const Q
                            .toJson(QJsonDocument::Compact);
         draft.at(group.toStdString()).at(key.toStdString()) =
             Json::parse(encoded.toStdString()).at("value");
-        validate_config(draft);
+        if (draft == config_)
+            return true;
+        validate_config(draft, ConfigValidation::Stored);
+        if (group == "shortcuts") {
+            auto diagnostic = shortcut_diagnostic(draft.at("shortcuts"), key.toStdString());
+            if (!diagnostic.empty())
+                throw ShortcutError(diagnostic);
+        }
         config_ = std::move(draft);
         error_.clear();
         status_.clear();
@@ -213,10 +224,18 @@ void SettingsBackend::discard() {
     emit stateChanged();
 }
 void SettingsBackend::apply() {
+    if (busy_)
+        return;
     if (loadFailed_ && !repairRequested_) {
         error_ = QString::fromUtf8(
             "原设置或短语无法读取。为保留现有数据，请先恢复有效备份，再应用更改。");
         emit stateChanged();
+        return;
+    }
+    try {
+        validate_config(config_);
+    } catch (const std::exception &e) {
+        fail(e);
         return;
     }
     run("configure");
@@ -252,6 +271,9 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
     auto phrases = phrases_;
     const bool autoStart = autoStart_;
     const bool repair = repairRequested_ && loadFailed_;
+    const bool conditional = operation == "configure" && !repair;
+    auto savedConfig = conditional ? savedConfig_ : Json{};
+    auto savedPhrases = conditional ? savedPhrases_ : std::vector<Phrase>{};
     connect(watcher, &QFutureWatcher<OperationResult>::finished, this, [this, watcher, operation] {
         auto result = watcher->result();
         watcher->deleteLater();
@@ -267,8 +289,7 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
                 savedConfig_ = config_;
                 phrases_ = result.phrases;
                 savedPhrases_ = phrases_;
-                if (operation == "restore" || operation == "status" || operation == "configure")
-                    loadFailed_ = false;
+                loadFailed_ = false;
                 repairRequested_ = false;
                 emit changed();
             }
@@ -279,14 +300,16 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
         }
         emit stateChanged();
     });
-    watcher->setFuture(QtConcurrent::run([paths, config, phrases, autoStart, operation, file,
-                                          repair] {
+    watcher->setFuture(QtConcurrent::run([paths, config, phrases, autoStart, operation, file, repair,
+                                         conditional, savedConfig = std::move(savedConfig),
+                                         savedPhrases = std::move(savedPhrases)] {
         OperationResult result;
         try {
             Client client(paths.runtime / "engine.sock");
+            const auto snapshotOp = conditional || operation == "status" ? "configuration" : "status";
             Json status;
             try {
-                status = client.call({{"op", "status"}}, 1500);
+                status = client.call({{"op", snapshotOp}}, 1500);
             } catch (const RpcError &) {
                 throw;
             } catch (const std::exception &) {
@@ -298,7 +321,7 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(130);
                 for (;;) {
                     try {
-                        status = client.call({{"op", "status"}}, 1500);
+                        status = client.call({{"op", snapshotOp}}, 1500);
                         break;
                     } catch (const RpcError &) {
                         throw;
@@ -314,12 +337,21 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
                 throw std::runtime_error(
                     status.value("diagnostic", std::string("请从有效备份恢复配置。")));
             if (operation == "configure") {
-                validate_config(config);
                 Json request = {{"op", "configure"}, {"config", config}};
                 if (repair)
                     request["repair_config"] = true;
-                else
-                    request["phrases"] = format_phrases(phrases);
+                else {
+                    const auto &activeConfig = status.at("config");
+                    const auto &activePhrases = status.at("phrases").get_ref<const std::string &>();
+                    const auto saved = format_phrases(savedPhrases);
+                    if (activeConfig != savedConfig ||
+                        format_phrases(parse_phrases(activePhrases)) != saved)
+                        throw std::runtime_error(draftConflict);
+                    auto next = format_phrases(phrases);
+                    request["expected_config"] = activeConfig;
+                    request["expected_phrases"] = activePhrases;
+                    request["phrases"] = next == saved ? activePhrases : std::move(next);
+                }
                 auto reply = client.call(request, 180000);
                 result.config = reply.at("config");
                 result.phrases = phrases;
@@ -331,6 +363,7 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
                 atomic_write(path, reply.at("backup").dump(2) + "\n");
             } else if (operation == "restore") {
                 auto archive = Json::parse(read_file(localPath(file), 136 * 1024 * 1024));
+                validate_config(archive.at("config"));
                 auto reply = client.call({{"op", "restore"}, {"backup", archive}}, 180000);
                 result.config = reply.at("config");
                 if (fs::exists(paths.data / "phrases.tsv"))
@@ -338,12 +371,15 @@ void SettingsBackend::run(const QString &operation, const QUrl &file) {
                         parse_phrases(read_file(paths.data / "phrases.tsv", 8 * 1024 * 1024));
             } else {
                 result.config = status.at("config");
-                if (fs::exists(paths.data / "phrases.tsv"))
-                    result.phrases =
-                        parse_phrases(read_file(paths.data / "phrases.tsv", 8 * 1024 * 1024));
+                result.phrases = parse_phrases(status.at("phrases").get_ref<const std::string &>());
             }
             if (operation != "backup")
-                validate_config(result.config);
+                validate_config(result.config, ConfigValidation::Stored);
+        } catch (const RpcError &e) {
+            result.error = QString::fromUtf8(e.reply().contains("error_code") &&
+                                                      e.reply()["error_code"] == "conflict"
+                                                  ? draftConflict
+                                                  : e.what());
         } catch (const std::exception &e) {
             result.error = QString::fromUtf8(e.what());
         }

@@ -189,3 +189,50 @@ x64/x86 输入组件与控制工具均构建通过，x86 控制 API 检查单独
 `.cache/installed-validation-72b836cfcfc74714b63e3443c1cf6659`。
 安装失败恢复测试再次通过：连续两次模拟系统安装失败后，已有成功版本清单保持不变，
 失败尝试单独记录，不修改真实用户安装。
+
+## 词库恢复定向验证（2026-12-01）
+
+在 macOS arm64 上仅构建共享配置与备份核心，`config` 测试 **1/1 通过**。
+测试在独立临时目录中模拟 `rime_ime_pinyin.userdb`，备份后改写 `CURRENT` 和含 NUL 字节的
+`.ldb` 文件，再新增一份 `.ldb`。恢复后的 `CURRENT` 和原 `.ldb` 与备份逐字节一致，
+备份之后新增的 `.ldb` 已移除，备份清单与恢复目录均排除了 `LOCK` 和生成的 `build` 目录。
+在临时源码副本中模拟恢复时沿用当前词库字节，原测试放行，新断言在二进制字节比较处报错。
+Windows worker 重新打开真实学习词库、重启后候选排序及跨应用输入仍待现场验证。
+
+```sh
+check_dir=$(mktemp -d /private/tmp/r-ime-config.XXXXXX)
+cmake -S . -B "$check_dir/build" -G Ninja \
+  -DRIME_BUILD_ENGINE=OFF -DRIME_BUILD_FCITX=OFF -DRIME_BUILD_SETTINGS=OFF \
+  -DRIME_BUILD_WINDOWS_TSF=OFF -DRIME_BUILD_CONTROL=OFF
+cmake --build "$check_dir/build" --target config-test --parallel 2
+TMPDIR="$check_dir" ctest --test-dir "$check_dir/build" -R '^config$' --output-on-failure
+```
+
+### Windows 实际应用验收清单
+
+使用可交互的 Windows 11 桌面和独立测试数据。每项记录 Windows 构建号、R-IME 安装版本、
+应用版本及位数、输入控件、候选窗的绘制方和最终落字。
+
+| 应用 | 输入控件 |
+| --- | --- |
+| Windows 记事本 | 文档正文 |
+| Word | 文档正文 |
+| Edge | 本地测试页的 `textarea` 和 `contenteditable` |
+| VS Code | 编辑器和集成终端 |
+
+1. 每个控件分别用空格、数字和鼠标选择将 `nihao` 提交为“你好”，每次只落字一次。另测
+   Enter 提交原码及 Esc 取消，比较操作前后的正文。
+2. 在预编辑期间先测试切换到另一应用，再新起组合测试用 `Win + 空格` 切出 R-IME。核对旧
+   预编辑和候选消失、已提交文本保持原样、返回后可重新组合。另在预编辑中单按默认的 `Shift`，
+   核对原码提交一次、“中 / A”状态同步，以及半角英文模式下普通按键透传。
+3. 记录独立测试数据中一个低位候选学习前后的排序和提交文本，选取能稳定复现排序变化的候选。
+   加入一条唯一的自定义短语并导出完整备份。用同版本的空白测试数据先核对学习前的候选，
+   再恢复备份并重启 worker。分别在记事本与 Word 核对学习后的候选顺序、文字提交和自定义短语。
+
+### 平台差异
+
+| 项目 | Windows TSF | Linux Fcitx 5 |
+| --- | --- | --- |
+| 系统输入法切换 | Windows 管理 `Win + 空格` | 切换键由桌面和 Fcitx 配置 |
+| 预编辑与候选窗 | 应用绘制文档中的预编辑，可通过 TSF UIElement 接管候选窗 | Fcitx 前端支持时使用 R-IME 专属候选窗，其他情况可回退至 Fcitx 标准候选窗 |
+| 用户词库及引擎连接 | `%LOCALAPPDATA%/R-IME/data/rime`，每用户命名管道 | `$XDG_DATA_HOME/r-ime/rime`（默认 `~/.local/share/r-ime/rime`），每用户 Unix socket |

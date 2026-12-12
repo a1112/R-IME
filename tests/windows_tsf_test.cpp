@@ -1145,24 +1145,46 @@ int wmain(int argc, wchar_t **argv) {
         check(!consumed, "Control+C passes through without composition");
         auto cfg = rime_ime::load_config(rime_ime::Paths::from_environment().config);
         cfg["shortcuts"]["cancel"] = "F8";
-        cfg["shortcuts"]["toggle_ascii"] = "Control+j";
+        cfg["shortcuts"]["toggle_ascii"] = "Alt+Control+J";
         {
             rime_ime::Client worker(rime_ime::Paths::from_environment().runtime / "engine.sock");
             worker.call({{"op", "configure"}, {"config", cfg}}, 180000);
         }
         baseline = store->text;
         check(key('N'), "composition after live settings change");
+        {
+            auto paths = rime_ime::Paths::from_environment();
+            auto previous = rime_ime::read_file(paths.config);
+            auto collision = cfg;
+            collision["shortcuts"]["cancel"] = "Control+Alt+j";
+            rime_ime::Client worker(paths.runtime / "engine.sock");
+            bool rejected = false;
+            try {
+                worker.call({{"op", "configure"}, {"config", collision}}, 180000);
+            } catch (const rime_ime::RpcError &error) {
+                rejected = error.reply().value("error_code", "") == "invalid_request";
+            }
+            check(rejected && rime_ime::read_file(paths.config) == previous,
+                  "conflicting TSF shortcut leaves the live configuration intact");
+        }
         check(key(VK_F8), "custom cancel binding refreshed live");
         check(store->text == baseline, "custom cancel removes preedit");
         SetKeyboardState(control);
+        keys->OnTestKeyDown(context.Get(), 'J', 1, &consumed);
+        SetKeyboardState(original);
+        check(!consumed, "Control+j does not match the Control+Alt chord");
+        BYTE controlAlt[256]{};
+        std::copy_n(control, 256, controlAlt);
+        controlAlt[VK_MENU] = 0x80;
+        SetKeyboardState(controlAlt);
         BOOL toggle = key('J');
         SetKeyboardState(original);
-        check(toggle, "custom Control+j toggles without composition");
+        check(toggle, "Control+Alt+j matches the reordered uppercase binding");
         check(!key('N'), "custom binding selected ASCII mode");
-        SetKeyboardState(control);
+        SetKeyboardState(controlAlt);
         toggle = key('J');
         SetKeyboardState(original);
-        check(toggle, "custom Control+j toggles back");
+        check(toggle, "custom Control+Alt+j toggles back");
         store->readonly = true;
         check(!key('N'), "read-only context passes through");
         store->readonly = false;

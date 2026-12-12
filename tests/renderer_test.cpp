@@ -64,6 +64,12 @@ int main(int argc, char **argv) {
         if (top.hit(top.cells[0].x + 10, top.cells[0].y + 10) != 0 ||
             top.hit(20, top.next.y + 5) != -1)
             throw std::runtime_error("scroll viewport hit testing failed");
+        overflow.preedit = "ni hao";
+        auto short_view = renderer.layout(overflow, 240, 172);
+        const auto &selected = short_view.cells[8];
+        if (selected.h <= short_view.viewport.h || selected.y < short_view.viewport.y ||
+            short_view.hit(selected.x + 10, selected.y + 10) != 8)
+            throw std::runtime_error("tall selected candidate must show its first line");
         std::cout
             << "Pango long-candidate metrics, bounded scrolling and four rendered themes passed\n";
     } catch (const std::exception &e) {

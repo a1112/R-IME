@@ -23,6 +23,20 @@
 extern char **environ;
 namespace rime_ime {
 using namespace fcitx;
+namespace {
+Shortcut shortcut_event(const Key &raw) {
+    const auto states = raw.states();
+    if (states.test(KeyState::Mod3))
+        return {};
+    const auto sym = raw.sym() == FcitxKey_ISO_Left_Tab ? FcitxKey_Tab : raw.sym();
+    return {static_cast<std::uint32_t>(sym),
+            (states.test(KeyState::Ctrl) ? Shortcut::Control : 0u) |
+                (states.test(KeyState::Alt) ? Shortcut::Alt : 0u) |
+                (states.test(KeyState::Shift) ? Shortcut::Shift : 0u) |
+                (states.test(KeyState::Super) || states.test(KeyState::Super2) ? Shortcut::Super
+                                                                             : 0u)};
+}
+} // namespace
 struct State : InputContextProperty {
     uint64_t session = 0, epoch = 0;
     bool shift_pending = false, ascii = false;
@@ -86,7 +100,6 @@ class Engine final : public InputMethodEngineV2 {
               [this](InputContext *ic, bool backward) {
                   operation(ic, {{"op", "page"}, {"backward", backward}});
               }) {
-        config_ = default_config();
         refresh_config();
         instance_->inputContextManager().registerProperty("r-ime-state", &factory_);
         add_action("r-ime-ascii", "中 / A",
@@ -179,8 +192,9 @@ class Engine final : public InputMethodEngineV2 {
         refresh_config();
         const auto sym = e.key().sym();
         const bool shift = sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
-        auto shortcut = config_["shortcuts"]["toggle_ascii"].get<std::string>();
-        if (shift && shortcut == "Shift") {
+        if (!shortcuts_.toggle_ascii.is_shift_tap())
+            s->shift_pending = false;
+        if (shift && shortcuts_.toggle_ascii.is_shift_tap()) {
             if (!e.isRelease()) {
                 s->shift_pending =
                     e.key().states().toInteger() == 0 || e.key().states() == KeyState::Shift;
@@ -196,7 +210,12 @@ class Engine final : public InputMethodEngineV2 {
             s->shift_pending = false;
         if (e.isRelease())
             return;
-        if (shortcut != "Shift" && e.key().check(Key(shortcut))) {
+        // The normalized Fcitx key can remove Shift from letter events.
+        const auto pressed = shortcut_event(e.rawKey());
+        auto matches = [&](const Shortcut &binding) {
+            return binding.matches(pressed.key, pressed.modifiers);
+        };
+        if (matches(shortcuts_.toggle_ascii)) {
             if (operation(ic, {{"op", "toggle_ascii"}}))
                 e.filterAndAccept();
             return;
@@ -205,11 +224,11 @@ class Engine final : public InputMethodEngineV2 {
                         {"keycode", uint32_t(sym)},
                         {"modifiers", uint32_t(e.key().states().toInteger() & 0xffff)}};
         if (!s->snapshot.value("preedit", std::string{}).empty()) {
-            if (e.key().check(Key(config_["shortcuts"]["next_page"].get<std::string>())))
+            if (matches(shortcuts_.next_page))
                 request = {{"op", "page"}, {"backward", false}};
-            else if (e.key().check(Key(config_["shortcuts"]["previous_page"].get<std::string>())))
+            else if (matches(shortcuts_.previous_page))
                 request = {{"op", "page"}, {"backward", true}};
-            else if (e.key().check(Key(config_["shortcuts"]["cancel"].get<std::string>())))
+            else if (matches(shortcuts_.cancel))
                 request = {{"op", "reset"}};
         }
         if (operation(ic, std::move(request)))
@@ -249,7 +268,9 @@ class Engine final : public InputMethodEngineV2 {
                              ? std::filesystem::last_write_time(paths_.config)
                              : std::filesystem::file_time_type{};
             if (stamp != config_stamp_) {
-                config_ = load_config(paths_.config);
+                auto next = load_config(paths_.config);
+                shortcuts_ = active_shortcuts(next.at("shortcuts"));
+                config_ = std::move(next);
                 config_stamp_ = stamp;
             }
         } catch (const std::exception &e) {
@@ -411,7 +432,8 @@ class Engine final : public InputMethodEngineV2 {
     Instance *instance_;
     Paths paths_;
     Client client_;
-    Json config_;
+    Json config_ = default_config();
+    ShortcutBindings shortcuts_ = active_shortcuts(config_.at("shortcuts"));
     std::filesystem::file_time_type config_stamp_{};
     uint64_t epoch_ = 1;
     FactoryFor<State> factory_;

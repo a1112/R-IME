@@ -84,8 +84,8 @@ Layout Renderer::layout(const Frame &f, double max_width, double max_height, dou
     if (scroll < 0) {
         scroll = 0;
         if (f.selected >= 0 && f.selected < int(l.cells.size())) {
-            auto cell = l.cells[f.selected];
-            scroll = std::max(0., cell.y + cell.h - (top + l.viewport.h));
+            const auto &cell = l.cells[f.selected];
+            scroll = cell.h > l.viewport.h ? cell.y - top : cell.y + cell.h - (top + l.viewport.h);
         }
     }
     l.scroll = std::clamp(scroll, 0., l.max_scroll);

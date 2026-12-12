@@ -10,6 +10,7 @@ import time
 
 def main():
     engine, ctl, overlay = map(Path, sys.argv[1:4])
+    consumer = Path(sys.argv[4]) if len(sys.argv) > 4 else None
     assert ctl.is_file(), "r-ime-ctl has not been implemented"
     with tempfile.TemporaryDirectory(prefix="r-ime-control-中文-") as directory:
         root = Path(directory)
@@ -17,19 +18,22 @@ def main():
         if os.name == "nt":
             env["RIME_USER_ROOT"] = str(root)
             command = [str(engine)]
+            config_path = root / "config/config.json"
         else:
             for key, name in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                               ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime")]:
                 env[key] = str(root / name)
                 (root / name).mkdir(mode=0o700)
             command = [str(engine), "--overlay", str(overlay)]
+            config_path = root / "config/r-ime/config.json"
         log = (root / "worker.log").open("wb")
         worker = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         bridges = []
 
-        def run(*args, input=None, code=0):
-            result = subprocess.run([str(ctl), *args], input=input, env=env,
-                                    capture_output=True, text=True, encoding="utf-8", timeout=200)
+        def run(*args, input=None, code=0, cwd=None, executable=ctl):
+            result = subprocess.run([str(executable), *args], input=input, env=env,
+                                    cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                                    timeout=200)
             assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
             assert not result.stderr, (args, result.stderr)
             return json.loads(result.stdout)
@@ -89,12 +93,53 @@ def main():
             snapshot = request(a, {"op": "configuration"})
             session = request(a, {"op": "create"})["session"]
             request(a, {"op": "key", "session": session, "keycode": ord("n"), "modifiers": 0})
-            assert run("config", "set", "/appearance/theme", '"dark"')["config"]["appearance"]["theme"] == "dark"
+            active = run("config", "set", "/appearance/theme", '"dark"')["config"]
+            assert active["appearance"]["theme"] == "dark"
+            if consumer:
+                status = run("status")
+                effective = run("config", "get")
+                assert status["version"] == effective["version"] == 1
+                assert status["config"] == effective["config"] == active
+                assert effective["recovery_required"] is False
+                for sample, reference in [(run(executable=consumer), status),
+                                          (run("config", "get", executable=consumer), effective)]:
+                    sample.pop("id")
+                    reference.pop("id")
+                    assert sample == reference
+                if os.name != "nt":
+                    socket = root / "runtime/r-ime/engine.sock"
+                    socket.chmod(0o660)
+                    try:
+                        assert run("status", code=1)["error"]["code"] == "transport_error"
+                        assert run("config", "get", executable=consumer, code=1)["error"]["code"] == "transport_error"
+                    finally:
+                        socket.chmod(0o600)
             stale = request(b, {"op": "configure", "config": snapshot["config"],
                                 "expected_config": snapshot["config"],
                                 "expected_phrases": snapshot["phrases"]})
             assert not stale["ok"] and stale["error"]["code"] == "conflict", stale
             assert stale["sessions_invalidated"] is False
+            assert request(a, {"op": "status", "session": session})["preedit"]
+            assert run("config", "get")["config"]["shortcuts"]["toggle_ascii"] == "Shift"
+            run("config", "set", "/shortcuts/toggle_ascii", '"Alt+Control+J"')
+            run("config", "set", "/shortcuts/cancel", '"Shift+j"')
+            before_shortcuts = run("config", "get")["config"]
+            before_bytes = config_path.read_bytes()
+            assert before_shortcuts["shortcuts"]["toggle_ascii"] == "Alt+Control+J"
+            assert before_shortcuts["shortcuts"]["cancel"] == "Shift+j"
+            for shortcut in ('"Control+Alt+j"', '"Control+Shift"'):
+                rejected = run("config", "set", "/shortcuts/next_page", shortcut, code=1)
+                assert rejected["error"]["code"] == "invalid_request", rejected
+                assert "next_page" in rejected["error"]["message"]
+            raw = json.loads(json.dumps(before_shortcuts))
+            raw["shortcuts"]["next_page"] = "Control+Alt+j"
+            rejected = request(a, {"op": "configure", "config": raw})
+            assert rejected["error"]["code"] == "invalid_request", rejected
+            assert "toggle_ascii" in rejected["error"]["message"]
+            assert "next_page" in rejected["error"]["message"]
+            assert rejected["sessions_invalidated"] is False
+            assert config_path.read_bytes() == before_bytes
+            assert run("config", "get")["config"] == before_shortcuts
             assert request(a, {"op": "status", "session": session})["preedit"]
             request(a, {"op": "reset", "session": session})
             request(a, {"op": "destroy", "session": session})
@@ -120,10 +165,10 @@ def main():
                                     "modifiers": 0})
             assert reply["candidates"][0]["text"] == "中文控制短语"
             export = root / "短语 export.tsv"
-            run("phrases", "export", str(export))
+            run("phrases", "export", export.name, cwd=root)
             assert export.read_text(encoding="utf-8") == "ceshi\t中文控制短语\t456\n"
             archive = root / "备份 backup.json"
-            run("backup", str(archive))
+            run("backup", archive.name, cwd=root)
             assert json.loads(archive.read_text(encoding="utf-8"))["format"] == "r-ime-backup"
             blocked_export = root / "directory instead of file"
             blocked_export.mkdir()
@@ -142,15 +187,22 @@ def main():
             before["appearance"]["theme"] = "light"
             config_file.write_text(json.dumps(before), encoding="utf-8")
             assert run("config", "import", str(config_file))["config"] == before
+            saved_config = config_path.read_bytes()
             if os.name == "nt":
                 assert request(a, {"op": "shutdown"})["ok"]
                 worker.wait(timeout=10)
             else:
                 worker.terminate()
                 worker.wait(timeout=10)
-            disconnected = run("status", code=1)
-            assert disconnected["error"]["code"] == "transport_error"
-            assert disconnected["sessions_invalidated"] is True
+            for command in [("status",), ("config", "get")]:
+                disconnected = run(*command, code=1)
+                assert disconnected["version"] == 1 and disconnected["ok"] is False
+                assert disconnected["error"]["code"] == "transport_error"
+                assert disconnected["sessions_invalidated"] is True
+                assert "config" not in disconnected
+                if consumer:
+                    assert run(*command, executable=consumer, code=1) == disconnected
+            assert config_path.read_bytes() == saved_config
             print("Local control CLI: real sessions, ownership, JSONL errors, config, modes, Unicode phrases and backup passed")
         finally:
             for process in bridges:

@@ -45,7 +45,7 @@ class EngineIntegration(unittest.TestCase):
     def req(self, op, session=0, **fields):
         type(self).seq += 1
         req = dict(version=1, id=type(self).seq, session=session, op=op, **fields)
-        self.stream.write((json.dumps(req)+'\n').encode())
+        self.sock.sendall((json.dumps(req)+'\n').encode())
         response=json.loads(self.stream.readline())
         self.assertEqual(response['id'],req['id'])
         return response
@@ -148,11 +148,21 @@ class EngineIntegration(unittest.TestCase):
         self.assertFalse(migrated['sessions_invalidated'])
         self.assertEqual(self.req('status')['config'],original)
         updated['appearance']['page_size']=7
-        result=self.req('configure',config=updated,phrases='rime\t我的定制输入法\t100\n')
+        phrases = ('# no comment\n# 合成 TSV 注释\n'
+                   'rime\t我的定制输入法\t100\n'
+                   'auditzz\t#项目标签\t100\n')
+        result=self.req('configure',config=updated,phrases=phrases)
         self.assertTrue(result['ok'],result)
-        s=self.create();result=self.type_keys(s,'rime')
-        self.assertEqual(result['candidates'][0]['text'],'我的定制输入法')
-        self.req('reset',s);result=self.type_keys(s,'shi');self.assertEqual(len(result['candidates']),7)
+
+        def assert_phrase_commits(session):
+            for code, text in [('rime', '我的定制输入法'), ('auditzz', '#项目标签')]:
+                candidates = [item['text'] for item in self.type_keys(session, code)['candidates']]
+                self.assertIn(text, candidates)
+                self.assertEqual(self.req('select', session, index=candidates.index(text))['commit'], text)
+            self.assertEqual(self.req('configuration')['phrases'], phrases)
+
+        s=self.create();assert_phrase_commits(s)
+        result=self.type_keys(s,'shi');self.assertEqual(len(result['candidates']),7)
         archive=self.req('backup');self.assertTrue(archive['ok'],archive)
         self.assertTrue(any('.userdb/' in item['path'] for item in archive['backup']['files']),
                         'enabled learning produced no persistent user dictionary')
@@ -170,7 +180,8 @@ class EngineIntegration(unittest.TestCase):
         self.assertEqual(self.req('status')['config'],updated)
         invalid=json.loads(json.dumps(archive['backup']));invalid['files'][0]['path']='../escape'
         self.assertFalse(self.req('restore',backup=invalid)['ok'])
-        s=self.create();self.assertTrue(self.type_keys(s,'nihao')['candidates']);self.req('destroy',s)
+        s=self.create();assert_phrase_commits(s)
+        self.assertTrue(self.type_keys(s,'nihao')['candidates']);self.req('destroy',s)
         self.assertTrue(self.req('configure',config=original,phrases='')['ok'])
 
     def test_05b_configuration_snapshot_and_conditional_updates(self):

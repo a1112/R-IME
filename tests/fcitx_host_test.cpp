@@ -1,3 +1,4 @@
+#include "../src/ipc/client.hpp"
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/key.h>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <rime_ime/config.hpp>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -164,6 +166,19 @@ private:
         context_->type("nihao");
         require(other.inputPanel().clientPreedit().toString() == "other frontend preedit", "R-IME changed unrelated context preedit");
         require(bool(other.inputPanel().customInputPanelCallback()), "R-IME cleared unrelated context callback");
+        auto paths = rime_ime::Paths::from_environment();
+        auto config = rime_ime::load_config(paths.config);
+        config["shortcuts"]["toggle_ascii"] = "Alt+Control+J";
+        config["shortcuts"]["cancel"] = "Shift+j";
+        rime_ime::Client worker(paths.runtime / "engine.sock");
+        worker.call({{"op", "configure"}, {"config", config}}, 180000);
+        require(context_->key("Shift+J") && context_->inputPanel().clientPreedit().empty(),
+                "explicit Shift on a letter is preserved for the cancel binding");
+        require(context_->key("Control+Alt+j"),
+                "Fcitx accepts the reordered and lowercase equivalent of the configured chord");
+        require(!context_->key("n"), "the configured Fcitx chord selected ASCII mode");
+        require(context_->key("Control+Alt+J"), "the equivalent Fcitx chord switches back");
+        context_->type("ni");
         context_->focusOut();
         require(context_->commits.size() == 3, "sensitive/context transitions produced unexpected commits");
         std::cout << "Real Fcitx addon host: preedit, Space, candidate click once, Shift tap/chord, focus cancellation, sensitive bypass, unrelated-context isolation, headless fallback passed\n";

@@ -1,10 +1,10 @@
 #include "rime_ime/config.hpp"
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -21,10 +21,20 @@
 
 namespace rime_ime {
 namespace {
+constexpr std::size_t config_limit = 1024 * 1024;
+constexpr std::size_t phrase_file_limit = 8 * 1024 * 1024;
+constexpr std::size_t phrase_count_limit = 100000;
 constexpr std::size_t archive_limit = 64 * 1024 * 1024;
 void check(bool ok, const std::string &message) {
     if (!ok)
         throw std::runtime_error(message);
+}
+bool integer_in_range(const Json &value, std::uint64_t minimum, std::uint64_t maximum) {
+    if (!value.is_number_integer() ||
+        (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
+        return false;
+    const auto number = value.get<std::uint64_t>();
+    return number >= minimum && number <= maximum;
 }
 fs::path env_path(const char *name, const fs::path &fallback) {
     auto value = std::getenv(name);
@@ -37,7 +47,7 @@ void no_symlink(const fs::path &path) {
     for (const auto &component : fs::absolute(path)) {
         current /= component;
         check(!fs::is_symlink(fs::symlink_status(current)),
-              "symbolic link is not allowed: " + current.string());
+              "symbolic link is not allowed: " + path_utf8(current));
     }
 }
 void private_directory(const fs::path &path) {
@@ -46,6 +56,27 @@ void private_directory(const fs::path &path) {
 #ifndef _WIN32
     fs::permissions(path, fs::perms::owner_all, fs::perm_options::replace);
 #endif
+}
+void preserve_shortcut_config(const fs::path &file, const std::string &contents) {
+    no_symlink(file);
+    for (std::size_t index = 1; ; ++index) {
+        auto copy = file;
+        copy += ".shortcuts-legacy";
+        if (index > 1)
+            copy += "." + std::to_string(index);
+        const auto status = fs::symlink_status(copy);
+        if (fs::is_regular_file(status) && fs::file_size(copy) == contents.size() &&
+            read_file(copy, config_limit) == contents)
+            return;
+        if (fs::exists(status))
+            continue;
+        std::error_code error;
+        if (fs::copy_file(file, copy, fs::copy_options::none, error))
+            return;
+        if (error != std::errc::file_exists)
+            throw fs::filesystem_error("cannot preserve the original shortcut configuration", file,
+                                       copy, error);
+    }
 }
 std::string encode_hex(const std::string &bytes) {
     static constexpr char digits[] = "0123456789abcdef";
@@ -71,6 +102,21 @@ std::string decode_hex(const std::string &value) {
     for (std::size_t i = 0; i < value.size(); i += 2)
         out += static_cast<char>((nibble(value[i]) << 4) | nibble(value[i + 1]));
     return out;
+}
+void validate_phrase(const Phrase &phrase, std::set<std::pair<std::string, std::string>> &seen) {
+    check(!phrase.code.empty() && phrase.code.size() <= 64 &&
+              std::all_of(phrase.code.begin(), phrase.code.end(),
+                          [](char c) { return (c >= 'a' && c <= 'z') || c == '\''; }),
+          "phrase code must contain lowercase letters or apostrophe");
+    check(!phrase.text.empty() && phrase.text.size() <= 4096 &&
+              std::none_of(phrase.text.begin(), phrase.text.end(),
+                           [](unsigned char c) { return c < 32 || c == 127; }),
+          "invalid phrase text");
+    // dump performs strict UTF-8 validation.
+    (void)Json(phrase.text).dump();
+    check(phrase.weight >= 0 && phrase.weight <= 1000000, "phrase weight must be 0–1000000");
+    check(seen.emplace(phrase.code, phrase.text).second, "duplicate phrase");
+    check(seen.size() <= phrase_count_limit, "too many phrases");
 }
 } // namespace
 Paths Paths::from_environment() {
@@ -120,9 +166,10 @@ Json default_config() {
               {"previous_page", "Page_Up"},
               {"cancel", "Escape"}}}};
 }
-void validate_config(const Json &cfg) {
-    check(cfg.dump().size() <= 1024 * 1024, "configuration exceeds 1 MiB");
-    check(cfg.is_object() && cfg.value("version", 0) == 1, "unsupported configuration version");
+void validate_config(const Json &cfg, ConfigValidation validation) {
+    check(cfg.dump().size() <= config_limit, "configuration exceeds 1 MiB");
+    check(cfg.contains("version") && integer_in_range(cfg.at("version"), 1, 1),
+          "unsupported configuration version");
     const auto &g = cfg.at("general");
     for (auto key : {"ascii", "simplified", "ascii_punctuation", "learning"})
         check(g.at(key).is_boolean(), std::string("expected boolean: ") + key);
@@ -131,12 +178,8 @@ void validate_config(const Json &cfg) {
     if (g.contains("full_shape"))
         check(g.at("full_shape").is_boolean(), "expected boolean: full_shape");
     const auto &a = cfg.at("appearance");
-    check(a.at("page_size").is_number_integer(), "page size must be an integer");
-    int page = a.at("page_size");
-    check(page >= 3 && page <= 9, "candidate count must be 3–9");
-    check(a.at("font_size").is_number_integer(), "font size must be an integer");
-    int size = a.at("font_size");
-    check(size >= 10 && size <= 40, "font size must be 10–40");
+    check(integer_in_range(a.at("page_size"), 3, 9), "candidate count must be an integer from 3 to 9");
+    check(integer_in_range(a.at("font_size"), 10, 40), "font size must be an integer from 10 to 40");
     check(a.at("font").is_string() && a.at("font").get<std::string>().size() <= 256,
           "invalid font name");
     auto theme = a.at("theme").get<std::string>();
@@ -147,37 +190,31 @@ void validate_config(const Json &cfg) {
     check(schema == "rime_ime_pinyin" || schema == "rime_ime_flypy" || schema == "rime_ime_ziranma",
           "unsupported input scheme");
     const auto &shortcuts = cfg.at("shortcuts");
-    std::set<std::string> used;
-    const std::regex binding("((Control|Alt|Shift|Super)\\+)*(Shift|Page_Up|Page_Down|Escape|Tab|F["
-                             "1-9]|F1[0-2]|[A-Za-z])");
-    for (auto key : {"toggle_ascii", "next_page", "previous_page", "cancel"}) {
-        auto value = shortcuts.at(key).get<std::string>();
-        check(value.size() <= 64 && std::regex_match(value, binding),
-              std::string("invalid shortcut: ") + key);
-        check(used.insert(value).second, "shortcut conflict: " + value);
-        check(value != "Alt+Tab" && value != "Control+Space" && value != "Super+Space",
-              "shortcut conflicts with common desktop binding: " + value);
-    }
+    for (auto action : {"toggle_ascii", "next_page", "previous_page", "cancel"})
+        check(shortcuts.at(action).is_string(), std::string("expected shortcut text: ") + action);
+    if (validation == ConfigValidation::Strict)
+        validate_shortcuts(shortcuts);
 }
-Json normalize_config(Json config) {
-    validate_config(config);
+Json normalize_config(Json config, ConfigValidation validation) {
+    validate_config(config, validation);
     if (!config["general"].contains("full_shape")) {
         config["general"]["full_shape"] = false;
-        validate_config(config);
+        check(config.dump().size() <= config_limit, "configuration exceeds 1 MiB");
     }
     return config;
 }
 std::string read_file(const fs::path &file, std::size_t limit) {
-    check(fs::is_regular_file(file), "not a regular file: " + file.string());
-    check(fs::file_size(file) <= limit, "file exceeds size limit: " + file.string());
+    check(fs::is_regular_file(file), "not a regular file: " + path_utf8(file));
+    check(fs::file_size(file) <= limit, "file exceeds size limit: " + path_utf8(file));
     std::ifstream stream(file, std::ios::binary);
-    check(bool(stream), "cannot open " + file.string());
+    check(bool(stream), "cannot open " + path_utf8(file));
     std::string result((std::istreambuf_iterator<char>(stream)), {});
-    check(!stream.bad(), "cannot read " + file.string());
+    check(!stream.bad(), "cannot read " + path_utf8(file));
     check(result.size() <= limit, "file exceeds size limit");
     return result;
 }
-void atomic_write(const fs::path &file, const std::string &data) {
+void atomic_write(const fs::path &path, const std::string &data) {
+    const auto file = fs::absolute(path);
     no_symlink(file);
 #ifdef _WIN32
     fs::create_directories(file.parent_path());
@@ -248,13 +285,35 @@ void atomic_write(const fs::path &file, const std::string &data) {
 Json load_config(const fs::path &file) {
     if (!fs::exists(file))
         return default_config();
-    return normalize_config(Json::parse(read_file(file, 1024 * 1024)));
+    return normalize_config(Json::parse(read_file(file, config_limit)), ConfigValidation::Stored);
 }
-void save_config(const fs::path &file, const Json &config) {
-    atomic_write(file, normalize_config(config).dump(2) + "\n");
+void save_config(const fs::path &file, const Json &config, ConfigValidation validation) {
+    const auto normalized = normalize_config(config, validation);
+    if (fs::is_regular_file(fs::symlink_status(file)) && fs::file_size(file) <= config_limit) {
+        const auto previous = read_file(file, config_limit);
+        auto stored = Json::parse(previous, nullptr, false);
+        if (stored.contains("shortcuts") &&
+            !shortcut_diagnostic(stored.at("shortcuts")).empty()) {
+            // Opening a deployed legacy configuration must preserve the actual file bytes.
+            if (validation == ConfigValidation::Stored && stored.contains("general") &&
+                stored["general"].is_object()) {
+                if (!stored["general"].contains("full_shape"))
+                    stored["general"]["full_shape"] = false;
+                if (stored == normalized)
+                    return;
+            }
+            preserve_shortcut_config(file, previous);
+        }
+    }
+    auto contents = normalized.dump(2);
+    if (contents.size() >= config_limit)
+        contents = normalized.dump();
+    if (contents.size() < config_limit)
+        contents.push_back('\n');
+    atomic_write(file, contents);
 }
 std::vector<Phrase> parse_phrases(const std::string &tsv) {
-    check(tsv.size() <= 8 * 1024 * 1024, "phrase file exceeds 8 MiB");
+    check(tsv.size() <= phrase_file_limit, "phrase file exceeds 8 MiB");
     std::vector<Phrase> result;
     std::istringstream input(tsv);
     std::string line;
@@ -270,33 +329,24 @@ std::vector<Phrase> parse_phrases(const std::string &tsv) {
                   line.find('\t', second + 1) == std::string::npos,
               "phrase rows require code, text, weight separated by tabs");
         Phrase phrase{line.substr(0, tab), line.substr(tab + 1, second - tab - 1), 0};
-        check(!phrase.code.empty() && phrase.code.size() <= 64 &&
-                  std::all_of(phrase.code.begin(), phrase.code.end(),
-                              [](char c) { return (c >= 'a' && c <= 'z') || c == '\''; }),
-              "phrase code must contain lowercase letters or apostrophe");
-        check(!phrase.text.empty() && phrase.text.size() <= 4096 &&
-                  std::none_of(phrase.text.begin(), phrase.text.end(),
-                               [](unsigned char c) { return c < 32 || c == 127; }),
-              "invalid phrase text");
-        // dump performs strict UTF-8 validation.
-        (void)Json(phrase.text).dump();
         auto value = line.substr(second + 1);
         auto [end, error] =
             std::from_chars(value.data(), value.data() + value.size(), phrase.weight);
-        check(error == std::errc{} && end == value.data() + value.size() && phrase.weight >= 0 &&
-                  phrase.weight <= 1000000,
+        check(error == std::errc{} && end == value.data() + value.size(),
               "phrase weight must be 0–1000000");
-        check(seen.emplace(phrase.code, phrase.text).second, "duplicate phrase");
+        validate_phrase(phrase, seen);
         result.push_back(std::move(phrase));
-        check(result.size() <= 100000, "too many phrases");
     }
     return result;
 }
 std::string format_phrases(const std::vector<Phrase> &phrases) {
     std::string result;
-    for (const auto &p : phrases)
-        result += p.code + '\t' + p.text + '\t' + std::to_string(p.weight) + '\n';
-    (void)parse_phrases(result);
+    std::set<std::pair<std::string, std::string>> seen;
+    for (const auto &phrase : phrases) {
+        validate_phrase(phrase, seen);
+        result += phrase.code + '\t' + phrase.text + '\t' + std::to_string(phrase.weight) + '\n';
+        check(result.size() <= phrase_file_limit, "phrase file exceeds 8 MiB");
+    }
     return result;
 }
 Json backup(const Paths &paths) {
@@ -315,24 +365,23 @@ Json backup(const Paths &paths) {
                 continue;
             }
             check(!entry.is_symlink(), "backup refuses symbolic links");
-            if (!entry.is_regular_file())
+            if (!entry.is_regular_file() || entry.path().filename() == "LOCK")
                 continue;
-            auto relative = fs::relative(entry.path(), paths.data);
-            metadata += relative.generic_string().size();
-            check(metadata <= 1024 * 1024 && result["files"].size() < 10000,
+            auto relative = fs::relative(entry.path(), paths.data).generic_u8string();
+            metadata += relative.size();
+            check(relative.size() <= 4096 && metadata <= 1024 * 1024 &&
+                      result["files"].size() < 10000,
                   "backup file metadata exceeds limit");
-            if (entry.path().filename() == "LOCK")
-                continue;
             auto bytes = read_file(entry.path(), archive_limit);
             total += bytes.size();
             check(total <= archive_limit, "backup exceeds 64 MiB");
-            result["files"].push_back(
-                {{"path", relative.generic_string()}, {"hex", encode_hex(bytes)}});
+            result["files"].push_back({{"path", std::string(relative.begin(), relative.end())},
+                                       {"hex", encode_hex(bytes)}});
         }
     return result;
 }
 void restore(const Paths &paths, const Json &document) {
-    check(document.at("format") == "r-ime-backup" && document.at("version") == 1,
+    check(document.at("format") == "r-ime-backup" && integer_in_range(document.at("version"), 1, 1),
           "unsupported backup format");
     validate_config(document.at("config"));
     check(document.at("files").is_array() && document["files"].size() <= 10000,
@@ -342,12 +391,13 @@ void restore(const Paths &paths, const Json &document) {
     std::size_t total = 0, metadata = 0;
     for (const auto &file : document["files"]) {
         std::string raw = file.at("path");
-        fs::path relative(raw);
+        const std::u8string utf8(raw.begin(), raw.end());
+        fs::path relative(utf8);
         metadata += raw.size();
         check(raw.size() <= 4096 && metadata <= 1024 * 1024, "backup file metadata exceeds limit");
         check(!raw.empty() && raw.find('\\') == std::string::npos &&
                   raw.find(':') == std::string::npos && raw.find('\0') == std::string::npos &&
-                  !relative.is_absolute() && raw == relative.lexically_normal().generic_string(),
+                  !relative.is_absolute() && utf8 == relative.lexically_normal().generic_u8string(),
               "invalid backup path");
         for (const auto &component : relative)
             check(component != ".." && component != "." && !component.empty(),
@@ -372,7 +422,7 @@ void restore(const Paths &paths, const Json &document) {
         for (const auto &[relative, bytes] : entries)
             atomic_write(stage / relative, bytes);
         if (fs::exists(stage / "phrases.tsv"))
-            (void)parse_phrases(read_file(stage / "phrases.tsv"));
+            (void)parse_phrases(read_file(stage / "phrases.tsv", phrase_file_limit));
         if (fs::exists(paths.data)) {
             fs::rename(paths.data, old);
             moved = true;
