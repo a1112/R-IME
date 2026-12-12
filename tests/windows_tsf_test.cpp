@@ -841,6 +841,24 @@ int wmain(int argc, wchar_t **argv) {
               "Native TSF host requires a foreground desktop window; run interactively or under "
               "the Windows debugger. Background CTest cannot claim desktop foreground focus.");
         dispatcher.Reset();
+        // The local test document can inherit the desktop's current IME mode.
+        // Start this thread in Chinese mode before asserting Pinyin behavior.
+        ComPtr<ITfCompartmentMgr> threadCompartments;
+        hr(manager.As(&threadCompartments), "Windows thread mode compartments");
+        ComPtr<ITfCompartment> openClose, conversion;
+        hr(threadCompartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &openClose),
+           "Windows IME open/close mode");
+        hr(threadCompartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                                               &conversion),
+           "Windows IME conversion mode");
+        VARIANT initialMode;
+        VariantInit(&initialMode);
+        initialMode.vt = VT_I4;
+        initialMode.lVal = TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL;
+        hr(conversion->SetValue(client, &initialMode), "set test thread conversion mode");
+        initialMode.lVal = 1;
+        hr(openClose->SetValue(client, &initialMode), "open IME on test thread");
+        pump();
         ComPtr<ITfFunctionProvider> functions;
         hr(manager->GetFunctionProvider(service_id, &functions),
            "thread manager publishes the Windows settings provider");
@@ -1087,11 +1105,6 @@ int wmain(int argc, wchar_t **argv) {
         check(store->text == baseline, "protected input is never sent to document");
         value.lVal = 0;
         hr(disabled->SetValue(client, &value), "enable context");
-        ComPtr<ITfCompartmentMgr> threadCompartments;
-        hr(manager.As(&threadCompartments), "Windows thread mode compartments");
-        ComPtr<ITfCompartment> openClose;
-        hr(threadCompartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &openClose),
-           "Windows IME open/close mode");
         hr(openClose->SetValue(client, &value), "Windows closes IME");
         pump();
         check(!key('N'), "Windows closed IME mode passes letters through");
